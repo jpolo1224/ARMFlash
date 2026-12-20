@@ -322,8 +322,9 @@ object TvMode {
             return
         }
         matchPanelTo(a, tv.refreshRate)
-        // Keys sent to the game's screen go to its focused view, as before (a WebView's page).
-        stage.post { firstFocusable(stage)?.let { it.isFocusableInTouchMode = true; it.requestFocus() } }
+        // Keys sent to the game's screen go to its focused view, as before (a WebView's page). The
+        // TV leaves touch mode with it, as the in-game menu's pad focus needs (see TvRemoteActivity).
+        stage.post { firstFocusable(stage)?.let { it.isFocusableInTouchMode = true; it.requestFocusFromTouch() } }
         Log.i(TAG, "TV mode: the running game is on display ${tv.displayId}")
     }
 

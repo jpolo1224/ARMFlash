@@ -76,14 +76,16 @@ open class TvRemoteActivity : Activity() {
     // (this one does), so the TV's content is focused by hand before a key goes on.
     // The view focused is the first one inside that takes focus itself (Compose's own view, a
     // WebView): making a container focusable instead would leave the keys stuck on the container.
-    private fun focusTv(a: Activity) {
+    // Android keeps touch mode per screen and the TV gets no input of its own, so it stays in touch
+    // mode, where the library's tiles take no focus and the D-pad moves nothing: the TV leaves it
+    // as a screen does when a key is pressed on it (requestFocusFromTouch).
+    private fun focusTv(root: View) {
         runCatching {
-            val decor = a.window.decorView
-            if (decor.findFocus() != null) return
-            val content = decor.findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
-            val v = TvMode.firstFocusable(content) ?: return
-            v.isFocusableInTouchMode = true
-            v.requestFocus()
+            val focused = root.findFocus()
+            if (focused != null && !root.isInTouchMode) return
+            val v = focused ?: TvMode.firstFocusable(root.findViewById<android.view.ViewGroup>(android.R.id.content) ?: root) ?: return
+            if (focused == null) v.isFocusableInTouchMode = true
+            v.requestFocusFromTouch()
         }
     }
 
@@ -98,12 +100,13 @@ open class TvRemoteActivity : Activity() {
         }
         val a = tv() ?: return true
         tvWindow(a)?.let { w ->
+            focusTv(w)
             // A key sent by hand gets none of Android's fallbacks: A presses and B closes, as they
             // do in a dialog that has the focus.
             if (!w.dispatchKeyEvent(event)) fallback(event)?.let { w.dispatchKeyEvent(it) }
             return true
         }
-        focusTv(a)
+        focusTv(a.window.decorView)
         if (!a.dispatchKeyEvent(event)) fallback(event)?.let { a.dispatchKeyEvent(it) }
         // Every key is the TV's: B or Back here must never close this screen.
         return true
@@ -121,9 +124,12 @@ open class TvRemoteActivity : Activity() {
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val a = tv() ?: return true
-        tvWindow(a)?.let { it.dispatchGenericMotionEvent(event); return true }
-        a.dispatchGenericMotionEvent(event)
-        return true
+        val took = tvWindow(a)?.dispatchGenericMotionEvent(event) ?: a.dispatchGenericMotionEvent(event)
+        // A game reads the sticks and the D-pad itself; the library doesn't. Android makes arrow keys
+        // of them, but only of movement the window with the controller leaves unhandled, and that
+        // is this one: what the TV doesn't take is left unhandled here, so Android's arrow keys come
+        // in and go on to the TV like any key (a DualSense's D-pad is movement, not keys).
+        return took || event.source and android.view.InputDevice.SOURCE_CLASS_JOYSTICK == 0
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
