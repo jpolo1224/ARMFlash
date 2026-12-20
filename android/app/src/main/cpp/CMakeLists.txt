@@ -33,20 +33,26 @@ else()
 endif()
 
 # LSFG frame generation for native Flash (lsfg/armflash_lsfg.h): ARMSX2's FrameGen passes (from Eden
-# and lsfg-vk, GPL-3.0-or-later) in a library of their own, loaded by fp-ruffle with dlopen. The
-# GitHub build only (ARMFLASH_LSFG): the Play build must not carry frame generation at all.
+# and lsfg-vk, GPL-3.0-or-later, and LSFG 4's from ARMSX3) in a library of their own, loaded by
+# fp-ruffle with dlopen and by the settings screens for the import check. Both flavours turn
+# ARMFLASH_LSFG on (app/build.gradle.kts), as in ARMSX2 since 2026-12-19. It runs only on the
+# Lossless.dll the user imports from their own copy; nothing of Lossless Scaling ships.
 if(ARMFLASH_LSFG)
+    # DXBC -> SPIR-V, for the shaders in a Lossless.dll from Lossless Scaling 3.3 or later, which
+    # ships them for D3D11 only (LSFG 4 never shipped any other way). See lsfg/dxbc.
+    add_subdirectory(lsfg/dxbc EXCLUDE_FROM_ALL)
     file(GLOB ARMFLASH_LSFG_FRAMEGEN CONFIGURE_DEPENDS lsfg/FrameGen/*.cpp)
     add_library(armflash_lsfg SHARED lsfg/armflash_lsfg.cpp lsfg/compat/armflash_compat.cpp ${ARMFLASH_LSFG_FRAMEGEN})
     set_target_properties(armflash_lsfg PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     target_include_directories(armflash_lsfg PRIVATE lsfg lsfg/compat lsfg/FrameGen)
     target_compile_options(armflash_lsfg PRIVATE -Wall -Wno-unused-function -Wno-missing-braces)
-    # Only the armflash_lsfg_* entry points are exported; the vk* function pointers stay inside.
+    # Only the armflash_lsfg_* entry points (and the settings screens' JNI) are exported; the vk*
+    # function pointers stay inside.
     target_link_options(armflash_lsfg PRIVATE "-Wl,-z,max-page-size=16384"
         "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/lsfg/armflash_lsfg.map")
     set_target_properties(armflash_lsfg PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lsfg/armflash_lsfg.map)
-    target_link_libraries(armflash_lsfg android log)
+    target_link_libraries(armflash_lsfg armflash_dxbc android log)
     message(STATUS "LSFG frame generation: on")
 else()
     message(STATUS "LSFG frame generation: not in this build")

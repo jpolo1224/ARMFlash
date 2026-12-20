@@ -61,9 +61,16 @@ ncurses (MIT), libedit (BSD), libffi (MIT) and GNU libc (LGPL-2.1). Source: Debi
 ## App libraries
 
 - **libadrenotools** (custom GPU drivers): BSD 2-Clause, Billy Laws. https://github.com/bylaws/libadrenotools
-- **Frame generation** (GitHub build only, `libarmflash_lsfg.so`): ARMSX2's port of the frame generation
-  from Eden (eden-emu, PR #4263) and lsfg-vk, GPL-3.0-or-later. Its interpolation shaders are not
-  included: they are read at run time from the user's own copy of Lossless Scaling.
+- **Frame generation** (`libarmflash_lsfg.so`): ARMSX2's port of the frame generation from Eden
+  (eden-emu, PR #4263) and lsfg-vk, GPL-3.0-or-later, with LSFG 4's passes from ARMSX3. Its
+  interpolation shaders are not included: they are read at run time from the user's own copy of
+  Lossless Scaling.
+- **DXVK's shader translator** (frame generation): DXVK's DXBC to SPIR-V translator, as packaged by
+  PancakeTAS/dxbc, zlib/libpng license, Philip Rebohle, Joshua Ashton, Robin Kertels and Jeffrey
+  Ellison. https://github.com/doitsujin/dxvk. It converts the D3D11 shaders in the user's own
+  Lossless.dll (Lossless Scaling 3.3 and later) to Vulkan. Altered by ARMSX2 (marked in the source,
+  `android/app/src/main/cpp/lsfg/dxbc`): built on its own, outside DXVK, and half-precision hints
+  kept.
 - **Discord Social SDK** (Discord presence and friends): Discord's SDK, used under Discord's developer terms.
   https://discord.com/developers/docs/discord-social-sdk/overview
 - **AndroidX, Jetpack Compose, Kotlin and kotlinx libraries**: Apache-2.0.

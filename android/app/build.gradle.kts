@@ -83,14 +83,17 @@ android {
             buildConfigField("boolean", "STORAGE_ALL_FILES", "true")
             // The in-app updater (src/github): never in the Play build.
             buildConfigField("boolean", "IN_APP_UPDATER", "true")
-            // LSFG frame generation (libarmflash_lsfg.so and src/github's settings): never in the
-            // Play build either, which gets neither the library nor its strings.
+            // LSFG frame generation (libarmflash_lsfg.so): in both flavours, as in ARMSX2 since
+            // 2026-12-19. Its code comes from Eden and lsfg-vk (GPL-3.0-or-later), ARMSX3 and DXVK
+            // (zlib); it runs only on the Lossless.dll the user imports from their own copy, so
+            // nothing of Lossless Scaling ships and nothing executable is downloaded.
             externalNativeBuild { cmake { arguments += listOf("-DARMFLASH_LSFG=ON") } }
         }
         create("play") {
             dimension = "store"
             buildConfigField("boolean", "STORAGE_ALL_FILES", "false")
             buildConfigField("boolean", "IN_APP_UPDATER", "false")
+            externalNativeBuild { cmake { arguments += listOf("-DARMFLASH_LSFG=ON") } }
         }
     }
     androidResources {

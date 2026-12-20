@@ -16,8 +16,12 @@ struct ArmflashLsfgConfig
 	u8 LsfgFlowScale = 100;
 	/// The half-precision shaders, when the device was created with shaderFloat16.
 	bool LsfgFp16 = false;
-	/// Kept for the ported code; ARMSX2's passes always use the performance shaders.
+	/// Performance Mode. LSFG 3.1 always runs its performance (3.1p) shaders here, as in ARMSX2;
+	/// LSFG 4 tracks motion at 324 lines at most, with one motion level fewer.
 	bool LsfgPerformance = true;
+	/// Frame generation model: 0 = LSFG 3.1, 1 = LSFG 4. LSFG 4 needs a Lossless.dll from
+	/// Lossless Scaling 3.3 or later; with an older one LSFG 3.1 runs.
+	u8 LsfgModel = 0;
 	/// Adaptive pacing's target in Hz (the display's rate), 0 for a fixed multiplier.
 	u32 LsfgTargetRate = 0;
 	/// The user's own Lossless.dll, copied into the app's files.

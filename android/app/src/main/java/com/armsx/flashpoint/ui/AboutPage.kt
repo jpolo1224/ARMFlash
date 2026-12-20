@@ -227,6 +227,8 @@ private val APP_CREDITS = listOf(
     "From ARMSX2" to "Touch control sprites, the in-game menu, battery indicator, custom driver manager, Discord presence, controller focus ring and the XMB wave background with its options, by the ARMSX2 team.",
     "XMB wave" to "The library background's wave, ported by the ARMSX2 team from linkev's PlayStation-3-XMB (MIT).",
     "Custom drivers" to "libadrenotools by Billy Laws (BSD 2-Clause).",
+    "Frame generation" to "ARMSX2's port of Eden's and lsfg-vk's frame generation (GPL-3.0-or-later), with LSFG 4 from ARMSX3. Its shaders come from your own copy of Lossless Scaling and are not included.",
+    "DXVK shader translator" to "DXVK's DXBC to SPIR-V translator by Philip Rebohle, Joshua Ashton, Robin Kertels and Jeffrey Ellison (zlib/libpng license), as packaged by PancakeTAS/dxbc and altered by ARMSX2. Converts the frame generation shaders in your own Lossless.dll (Lossless Scaling 3.3 and later) from D3D11 to Vulkan.",
     "Cursors" to "Modern Mac: Capitaine Cursors by Keefer Rourke and others (LGPL-3.0). Linux: DMZ-White by Novell (CC BY-SA 3.0).",
     "Windows players" to "Box64 by ptitSeb and contributors (MIT); Wine (LGPL-2.1; its iphlpapi.dll carries a fix from a later Wine version); Winlator's base system by brunodev85 (LGPL-2.1); Xvfb from X.Org (MIT) as built by Termux; players from Flashpoint's support packs.",
     "Secure Player" to "ARMFlash's own stand-in, following Flashpoint Secure Player by tomysshadow (MIT).",

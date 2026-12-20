@@ -1,7 +1,7 @@
 //! Frame generation (LSFG) for native Flash, through `libarmflash_lsfg.so`
 //! (android/app/src/main/cpp/lsfg, ARMSX2's frame generation behind a C ABI, see its
-//! `armflash_lsfg.h`). Only the GitHub build has the library, so it is opened at run time and
-//! every call here is a no-op without it.
+//! `armflash_lsfg.h`). Both builds have the library (since 2026-12-19, as in ARMSX2); it is still
+//! opened at run time, and every call here is a no-op without it.
 //!
 //! It runs on Ruffle's own wgpu device: before that device is made, [`prepare_device`] asks
 //! wgpu-hal (vendored, `ARMFLASH_FRAME_GENERATION_WANTED`) for the features its shaders need;
@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 
 use ash::vk::Handle;
 
-const ABI: u32 = 1;
+/// 2: the model and Performance Mode in the settings (armflash_lsfg.h).
+const ABI: u32 = 2;
 
 #[repr(C)]
 struct Device {
@@ -38,6 +39,8 @@ struct RawSettings {
     target_rate: u32,
     dll_path: *const c_char,
     cache_dir: *const c_char,
+    model: u32,
+    performance: u32,
 }
 
 struct Api {
@@ -114,7 +117,7 @@ static ATTACHED: AtomicU32 = AtomicU32::new(0);
 
 /// Before Ruffle's device is made: ask wgpu-hal for what frame generation's shaders need
 /// (the Vulkan memory model, null descriptors, and shaderFloat16 for Half Precision). Only
-/// in a build that has frame generation, so the Play build's device is exactly as before.
+/// when the library is there, so a build without it gets wgpu's device exactly as before.
 pub fn prepare_device(fp16: bool) {
     let wanted = if api().is_some() { 1 | if fp16 { 2 } else { 0 } } else { 0 };
     wgpu_hal::vulkan::ARMFLASH_FRAME_GENERATION_WANTED.store(wanted, Ordering::Relaxed);
@@ -162,11 +165,15 @@ pub struct Settings {
     pub adaptive: bool,
     pub dll: String,
     pub cache: String,
+    /// 0 LSFG 3.1, 1 LSFG 4 (needs a Lossless.dll from Lossless Scaling 3.3 or later).
+    pub model: u32,
+    /// Performance Mode: LSFG 4 tracks motion smaller, with one motion level fewer.
+    pub performance: bool,
 }
 
 impl Settings {
     pub fn parse(text: &str) -> Self {
-        let mut s = Settings { multiplier: 2, motion: 100, ..Default::default() };
+        let mut s = Settings { multiplier: 2, motion: 100, performance: true, ..Default::default() };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
@@ -177,6 +184,8 @@ impl Settings {
                 "adaptive" => s.adaptive = v.trim() == "1",
                 "dll" => s.dll = v.trim().to_string(),
                 "cache" => s.cache = v.trim().to_string(),
+                "model" => s.model = if v.trim() == "1" { 1 } else { 0 },
+                "performance" => s.performance = v.trim() == "1",
                 _ => {}
             }
         }
@@ -198,6 +207,8 @@ pub fn configure(s: &Settings, display_rate: f32) {
         target_rate: if s.adaptive { display_rate.round().max(0.0) as u32 } else { 0 },
         dll_path: dll.as_ptr(),
         cache_dir: cache.as_ptr(),
+        model: s.model,
+        performance: s.performance as u32,
     };
     unsafe { (a.configure)(&raw) };
 }

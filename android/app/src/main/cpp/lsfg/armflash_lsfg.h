@@ -6,8 +6,8 @@
 //
 // WHY A SEPARATE .so, AND WHY C
 //
-// - The Play build must not carry frame generation at all, so the library is built for the
-//   GitHub flavour only and the player finds out at run time whether it is there.
+// - It was GitHub-only at first; both flavours build it since 2026-12-19 (as ARMSX2's
+//   ab36e9071a), and the player still finds out at run time whether it is there.
 // - The frame-generation code (ARMSX2's FrameGen/, from Eden and lsfg-vk) calls Vulkan by its
 //   plain names. Here those are this library's own hidden function pointers, loaded from the
 //   player's vkGetInstanceProcAddr, so they cannot meet libvulkan's exported vk* functions
@@ -36,7 +36,8 @@
 extern "C" {
 #endif
 
-#define ARMFLASH_LSFG_ABI_VERSION 1u
+/// 2: the model and Performance Mode in ArmflashLsfgSettings, and armflash_lsfg_inspect_dll.
+#define ARMFLASH_LSFG_ABI_VERSION 2u
 
 /// What the player's device was created with (wgpu-hal's ARMFLASH_FRAME_GENERATION_ENABLED).
 #define ARMFLASH_LSFG_FEATURE_MEMORY_MODEL 1u
@@ -63,6 +64,8 @@ typedef struct ArmflashLsfgSettings {
 	uint32_t target_rate;  ///< adaptive pacing's target, Hz; 0 = a fixed multiplier
 	const char* dll_path;  ///< the user's Lossless.dll, a plain file path ("" = none)
 	const char* cache_dir; ///< where the translated shaders are cached
+	uint32_t model;        ///< 0 = LSFG 3.1, 1 = LSFG 4 (needs Lossless Scaling 3.3 or later)
+	uint32_t performance;  ///< Performance Mode: LSFG 4 tracks motion smaller, one level fewer
 } ArmflashLsfgSettings;
 
 /// Why frame generation cannot run, in the order it is decided (ARMSX2's GSLsfg::Unavailable;
@@ -118,6 +121,13 @@ float armflash_lsfg_display_fps(void);
 
 /// 1 when [path] is a readable PE image (structural only; any thread).
 int32_t armflash_lsfg_check_dll(const char* path);
+
+/// Reads and translates every shader in the DLL at [path], as an import check (ARMSX2's
+/// GSLsfg::InspectDll). The shader count, 0 when the file has no usable shaders, with bit 16 set
+/// when LSFG 4 is among them. Slow (the whole DLL); never on the main thread. Any thread; it
+/// touches no Vulkan, so it works with no device attached. The settings screens reach it through
+/// JNI (com.armsx.flashpoint.game.FrameGenNative).
+uint32_t armflash_lsfg_inspect_dll(const char* path);
 
 #ifdef __cplusplus
 } // extern "C"

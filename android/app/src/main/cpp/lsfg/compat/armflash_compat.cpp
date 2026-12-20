@@ -144,7 +144,7 @@ std::string_view GSCacheFile::GetBuildId()
 {
 	// Raise the number whenever the way shaders are read out of the DLL or adopted changes
 	// (LosslessDll.cpp, LsfgTranslate.cpp), so an old cache is made again instead of trusted.
-	return "armflash-lsfg-1";
+	return "armflash-lsfg-2"; // 2: Lossless Scaling 3.3 DLLs translated, LSFG 4
 }
 
 bool GSCacheFile::WriteFramedFile(const std::string& path, u32 kind, const Stamp& stamp, const void* data, size_t size)

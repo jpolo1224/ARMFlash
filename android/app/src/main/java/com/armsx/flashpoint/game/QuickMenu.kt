@@ -749,7 +749,7 @@ private fun DisplayPane(st: OverlayState, host: OverlayHost) {
     if (host.usesDriver) DriverCard(host)
     if (host.isFlash) RendererCard(host)
     if (host.hasShaders) ShaderCard(host)
-    // Frame generation (the GitHub build's FrameGenUi; the Play build's draws nothing).
+    // Frame generation (FrameGenUi), native Flash only.
     if (host.hasFrameGen) FrameGenCard(host)
     if (!host.usesDriver) SectionCard("GPU driver") {
         Text(

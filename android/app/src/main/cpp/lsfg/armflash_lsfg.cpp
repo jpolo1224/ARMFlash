@@ -28,10 +28,12 @@
 
 #include "Config.h"
 #include "common/Console.h"
+#include "common/FileSystem.h"
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
 #include "GS/Renderers/Vulkan/VKLoader.h"
 
 #include <android/native_window.h>
+#include <jni.h>
 
 #include <algorithm>
 #include <array>
@@ -83,6 +85,10 @@ namespace
 	std::atomic<bool> s_no_shaders{false};
 	std::atomic<bool> s_dll_ok{false};
 	std::atomic<bool> s_dll_set{false};
+	/// The DLL's size and modification time when it was last read: an import puts a new file at the
+	/// same path, and that must count as a new DLL (ARMSX2's lsfgDllChanged).
+	s64 s_dll_size = -1;
+	s64 s_dll_mtime = -1;
 	std::atomic<bool> s_fp16_active{false};
 	std::atomic<float> s_display_fps{0.0f};
 	std::atomic<float> s_gpu_ms{0.0f};
@@ -923,6 +929,8 @@ __attribute__((visibility("default"))) void armflash_lsfg_configure(const Armfla
 		const bool was_enabled = GSConfig.LsfgEnabled;
 		const bool was_fp16 = GSConfig.LsfgFp16;
 		const u8 was_flow = GSConfig.LsfgFlowScale;
+		const u8 was_model = GSConfig.LsfgModel;
+		const bool was_performance = GSConfig.LsfgPerformance;
 		const std::string was_dll = GSConfig.LsfgDllPath;
 
 		GSConfig.LsfgEnabled = settings->enabled != 0;
@@ -932,9 +940,19 @@ __attribute__((visibility("default"))) void armflash_lsfg_configure(const Armfla
 		GSConfig.LsfgTargetRate = std::min<u32>(settings->target_rate, 480);
 		CopyString(GSConfig.LsfgDllPath, settings->dll_path);
 		CopyString(GSConfig.CacheDir, settings->cache_dir);
+		// Read on the next frame: FrameGen rebuilds its passes when either changes, so a switch
+		// takes effect right away (ARMSX2's).
+		GSConfig.LsfgModel = settings->model == 1 ? 1 : 0;
+		GSConfig.LsfgPerformance = settings->performance != 0;
 		s_enabled.store(GSConfig.LsfgEnabled);
 
-		const bool dll_changed = was_dll != GSConfig.LsfgDllPath;
+		FILESYSTEM_STAT_DATA dll_stat;
+		if (GSConfig.LsfgDllPath.empty() || !FileSystem::StatFile(GSConfig.LsfgDllPath.c_str(), &dll_stat))
+			dll_stat = {-1, -1};
+		const bool dll_changed = was_dll != GSConfig.LsfgDllPath || dll_stat.Size != s_dll_size ||
+								 dll_stat.ModificationTime != s_dll_mtime;
+		s_dll_size = dll_stat.Size;
+		s_dll_mtime = dll_stat.ModificationTime;
 		if (dll_changed || !s_dll_set.load())
 		{
 			s_dll_set.store(!GSConfig.LsfgDllPath.empty());
@@ -955,11 +973,13 @@ __attribute__((visibility("default"))) void armflash_lsfg_configure(const Armfla
 		if (s_frame_gen && restart)
 			TearDownGeneration();
 		EnsureFrameGen();
-		if (was_enabled != GSConfig.LsfgEnabled || was_flow != GSConfig.LsfgFlowScale)
+		if (was_enabled != GSConfig.LsfgEnabled || was_flow != GSConfig.LsfgFlowScale || was_model != GSConfig.LsfgModel ||
+			was_performance != GSConfig.LsfgPerformance)
 		{
-			Console.WriteLn("LSFG: %s, x%u, motion %s, %s precision, pacing %s.", GSConfig.LsfgEnabled ? "on" : "off",
-				GSConfig.LsfgMultiplier, GSConfig.LsfgFlowScale >= 100 ? "auto" : "fixed", GSConfig.LsfgFp16 ? "half" : "full",
-				GSConfig.LsfgTargetRate ? "adaptive" : "fixed");
+			Console.WriteLn("LSFG: %s, %s, x%u, motion %s, %s precision, pacing %s, performance mode %s.",
+				GSConfig.LsfgEnabled ? "on" : "off", GSConfig.LsfgModel == 1 ? "LSFG 4" : "LSFG 3.1", GSConfig.LsfgMultiplier,
+				GSConfig.LsfgFlowScale >= 100 ? "auto" : "fixed", GSConfig.LsfgFp16 ? "half" : "full",
+				GSConfig.LsfgTargetRate ? "adaptive" : "fixed", GSConfig.LsfgPerformance ? "on" : "off");
 		}
 	}
 	catch (...)
@@ -1118,6 +1138,41 @@ __attribute__((visibility("default"))) float armflash_lsfg_display_fps(void)
 __attribute__((visibility("default"))) int32_t armflash_lsfg_check_dll(const char* path)
 {
 	return LooksLikeLosslessDll(path) ? 1 : 0;
+}
+
+__attribute__((visibility("default"))) uint32_t armflash_lsfg_inspect_dll(const char* path)
+{
+	// ARMSX2's GSLsfg::InspectDll.
+	try
+	{
+		if (!path || !*path)
+			return 0;
+		const VideoCore::FrameGen::DllContents c = VideoCore::FrameGen::InspectDll(path);
+		if (c.status != VideoCore::FrameGen::LosslessStatus::Ok || c.shaders == 0)
+		{
+			Console.Warning("LSFG: '%s' has no usable shaders (status %d).", path, static_cast<int>(c.status));
+			return 0;
+		}
+		Console.WriteLn("LSFG: imported %u shaders%s.", c.shaders, c.lsfg4 ? ", LSFG 4 included" : "");
+		return std::min<u32>(c.shaders, 0xFFFFu) | (c.lsfg4 ? 0x10000u : 0u);
+	}
+	catch (...)
+	{
+		return 0;
+	}
+}
+
+/// The settings screens' import check (com.armsx.flashpoint.game.FrameGenNative.inspect).
+__attribute__((visibility("default"))) jint Java_com_armsx_flashpoint_game_FrameGenNative_inspect(JNIEnv* env, jclass, jstring path)
+{
+	if (!path)
+		return 0;
+	const char* chars = env->GetStringUTFChars(path, nullptr);
+	if (!chars)
+		return 0;
+	const uint32_t result = armflash_lsfg_inspect_dll(chars);
+	env->ReleaseStringUTFChars(path, chars);
+	return static_cast<jint>(result);
 }
 
 } // extern "C"
