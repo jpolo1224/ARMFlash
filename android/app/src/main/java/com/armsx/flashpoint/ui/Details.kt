@@ -176,19 +176,19 @@ fun Details(vm: BrowseVm, game: Game, onPlay: (Game) -> Unit, onClose: (() -> Un
         val pack = full?.activeData
         if (installed && pack != null && dl == null) {
             var confirm by remember { mutableStateOf(false) }
-            val mb = (pack.size + (1 shl 19)) / (1 shl 20)
+            val size = sizeText(pack.size.toLong())
             Spacer(Modifier.height(6.dp))
             Box(
                 Modifier.fillMaxWidth().height(38.dp).padFocus(RoundedCornerShape(4.dp)).clip(RoundedCornerShape(4.dp))
                     .background(Fp.Field).clickable { confirm = true },
                 contentAlignment = Alignment.Center,
             ) {
-                Text("Uninstall  ($mb MB)", color = Fp.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text("Uninstall  ($size)", color = Fp.Text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
             }
             if (confirm) androidx.compose.material3.AlertDialog(
                 onDismissRequest = { confirm = false },
                 title = { Text("Uninstall ${g.title}?") },
-                text = { Text("This frees $mb MB. Your play history stays, and you can download it again any time.") },
+                text = { Text("This frees $size. Your play history stays, and you can download it again any time.") },
                 confirmButton = {
                     androidx.compose.material3.TextButton(
                         onClick = { confirm = false; vm.uninstall(full) },
