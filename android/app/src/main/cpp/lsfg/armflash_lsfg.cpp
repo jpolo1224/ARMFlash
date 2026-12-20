@@ -110,7 +110,12 @@ namespace
 	/// one. The real frame takes one; each generated frame one more.
 	u32 s_acquirable = 0;
 	u32 s_swap_built_for = 0; ///< the multiplier the image count was chosen for
-	bool s_swap_stale = false; ///< out of date or suboptimal: rebuilt before the next frame
+	bool s_swap_stale = false; ///< out of date, or the window really changed: rebuilt before the next frame
+	/// The last acquire or present said suboptimal: the next frame checks whether the window
+	/// really changed (see PrepareFrame).
+	bool s_swap_suboptimal = false;
+	/// The screen's turn when the chain was built (the chain itself is never turned).
+	VkSurfaceTransformFlagBitsKHR s_swap_screen_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 	VkFence s_acquire_fence = VK_NULL_HANDLE;
 
 	// --- frame resources ------------------------------------------------------------------------
@@ -487,8 +492,10 @@ namespace
 		s_acquirable = image_count >= caps.minImageCount ? image_count - caps.minImageCount + 1 : 1;
 		s_swap_built_for = multiplier;
 		s_swap_stale = false;
-		Console.WriteLn("LSFG: swap chain %ux%u, %u images (%u can be held), format %d.", extent.width, extent.height,
-			image_count, s_acquirable, static_cast<int>(format.format));
+		s_swap_suboptimal = false;
+		s_swap_screen_transform = caps.currentTransform;
+		Console.WriteLn("LSFG: swap chain %ux%u, %u images (%u can be held), format %d, screen turn %d.", extent.width,
+			extent.height, image_count, s_acquirable, static_cast<int>(format.format), static_cast<int>(caps.currentTransform));
 		return true;
 	}
 
@@ -504,7 +511,7 @@ namespace
 		if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 			return res;
 		if (res == VK_SUBOPTIMAL_KHR)
-			s_swap_stale = true;
+			s_swap_suboptimal = true;
 		if (*index >= s_swap_images.size())
 			return VK_ERROR_UNKNOWN;
 		// An acquire that returned success always signals its fence, so this is bounded by the
@@ -614,8 +621,23 @@ namespace
 	/// 1 when ready, -1 when the window or the device is gone.
 	s32 PrepareFrame(VkExtent2D extent, u32 multiplier)
 	{
+		// Suboptimal alone is no reason to rebuild. The chain is built unturned on purpose (the
+		// compositor turns the picture), and Android calls every present suboptimal while the screen
+		// is turned from its natural way: the Odin 3's panel is portrait and games run it landscape,
+		// so the chain was rebuilt, with the GPU idled, on every frame. Only a real change of the
+		// window's size or turn rebuilds it.
+		if (s_swap_suboptimal && s_swapchain != VK_NULL_HANDLE && !s_swap_stale)
+		{
+			s_swap_suboptimal = false;
+			VkSurfaceCapabilitiesKHR caps = {};
+			if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_gs_device->GetPhysicalDevice(), s_surface, &caps) != VK_SUCCESS ||
+				caps.currentTransform != s_swap_screen_transform ||
+				(caps.currentExtent.width != 0xFFFFFFFFu &&
+					(caps.currentExtent.width != s_swap_extent.width || caps.currentExtent.height != s_swap_extent.height)))
+				s_swap_stale = true;
+		}
 		// Rebuild the swap chain BEFORE anything is acquired from it: when it went out of date or
-		// suboptimal (a resize, a rotation), and when the multiplier wants another image count.
+		// the window changed (a resize, a rotation), and when the multiplier wants another image count.
 		if (s_swapchain == VK_NULL_HANDLE || s_swap_stale || s_swap_built_for != multiplier)
 		{
 			vkDeviceWaitIdle(s_vk_device);
@@ -811,7 +833,7 @@ namespace
 			// ★ VK_SUBOPTIMAL_KHR IS A SUCCESS CODE: the frame was presented.
 			const VkResult pres = vkQueuePresentKHR(s_gs_device->GetGraphicsQueue(), &present);
 			if (pres == VK_SUBOPTIMAL_KHR)
-				s_swap_stale = true;
+				s_swap_suboptimal = true;
 			else if (pres != VK_SUCCESS)
 			{
 				s_swap_stale = true;
@@ -822,7 +844,9 @@ namespace
 		const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 			&s_present_sems[real_index], 1, &s_swapchain, &real_index, nullptr};
 		const VkResult pres = vkQueuePresentKHR(s_gs_device->GetGraphicsQueue(), &present);
-		if (pres == VK_SUBOPTIMAL_KHR || pres == VK_ERROR_OUT_OF_DATE_KHR)
+		if (pres == VK_SUBOPTIMAL_KHR)
+			s_swap_suboptimal = true;
+		else if (pres == VK_ERROR_OUT_OF_DATE_KHR)
 			s_swap_stale = true;
 		else if (pres == VK_ERROR_SURFACE_LOST_KHR || pres == VK_ERROR_DEVICE_LOST)
 			return -1;
