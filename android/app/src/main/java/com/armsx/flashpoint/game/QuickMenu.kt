@@ -296,6 +296,9 @@ private fun MenuPage(st: OverlayState, host: OverlayHost, compact: Boolean, left
                 // A row picked up in the first tab's arrange view: up and down carry it.
                 is MenuInput.Move -> if (SessionOrder.lifted != null && (input.dir == FocusDirection.Up || input.dir == FocusDirection.Down)) {
                     SessionOrder.step(if (input.dir == FocusDirection.Up) -1 else 1)
+                } else if ((input.dir == FocusDirection.Left || input.dir == FocusDirection.Right) &&
+                    com.armsx.flashpoint.ui.PadSlider.step(if (input.dir == FocusDirection.Right) 1 else -1)) {
+                    // Left and right on a slider change it (ArrowSlider), as they do outside games.
                 } else if (!focusManager.moveFocus(input.dir)) {
                     view.requestFocus()
                     runCatching { (st.menuMemory.restore(st.tab) ?: first).requestFocus() }

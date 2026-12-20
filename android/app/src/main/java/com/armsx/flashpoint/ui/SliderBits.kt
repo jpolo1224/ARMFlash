@@ -19,6 +19,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -93,6 +94,14 @@ fun ArrowSlider(
         val snapped = if (step > 0f) Math.round((raw - valueRange.start) / step) * step + valueRange.start else raw
         return snapped.coerceIn(valueRange.start, valueRange.endInclusive)
     }
+    // A pad step: one notch, saved at once, as a tap on an arrow is.
+    val padStep = remember {
+        { d: Int ->
+            if (!latestEnabled) false
+            else { latestChange(stepped(d)); latestFinished?.invoke(); true }
+        }
+    }
+    DisposableEffect(Unit) { onDispose { if (PadSlider.focused === padStep) PadSlider.focused = null } }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         SliderStepArrow("‹", "Decrease", enabled && value > valueRange.start, onRelease = onValueChangeFinished) {
             onValueChange(stepped(-1))
@@ -103,7 +112,10 @@ fun ArrowSlider(
             valueRange = valueRange,
             onValueChangeFinished = onValueChangeFinished,
             enabled = enabled,
-            modifier = Modifier.weight(1f).then(sliderModifier).onPreviewKeyEvent { e ->
+            modifier = Modifier.weight(1f).then(sliderModifier).onFocusChanged {
+                if (it.isFocused) PadSlider.focused = padStep
+                else if (PadSlider.focused === padStep) PadSlider.focused = null
+            }.onPreviewKeyEvent { e ->
                 val d = when (e.key) {
                     Key.DirectionLeft -> -1
                     Key.DirectionRight -> 1
@@ -127,6 +139,18 @@ fun ArrowSlider(
             }
         }
     }
+}
+
+/**
+ * The arrow slider the pad's highlight is on, if any. The in-game menu moves its highlight itself
+ * (Pad.menuKey sends MenuInput.Move), so the pad's left and right never reach a slider there as
+ * keys: the menu offers them here first, and only moves the highlight when no slider takes them.
+ */
+object PadSlider {
+    internal var focused: ((Int) -> Boolean)? = null
+
+    /** One notch on the highlighted slider; false when no slider has the highlight. */
+    fun step(delta: Int): Boolean = focused?.invoke(delta) ?: false
 }
 
 /** One step down or up, held to repeat; [onRelease] when let go. */
