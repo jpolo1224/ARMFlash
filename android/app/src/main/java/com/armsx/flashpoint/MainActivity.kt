@@ -14,6 +14,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -270,11 +272,78 @@ private fun App(vm: BrowseVm) {
             )
         }
         vm.winAsk?.let { ask -> WindowsPlayersAsk(vm, ask) }
-        if (vm.status.isNotBlank()) {
-            LaunchedEffect(vm.status) { delay(4000); vm.status = "" }
-            Box(
-                Modifier.align(Alignment.BottomCenter).padding(16.dp).background(Color(0xEE111111)).padding(12.dp),
-            ) { Text(vm.status, color = Color.White) }
+        vm.massAsk?.let { ask ->
+            val fits = ask.free > ask.bytes + (64L shl 20)
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { vm.massAsk = null },
+                title = { Text("Download ${ask.games.size} ${if (ask.games.size == 1) "game" else "games"}?") },
+                text = {
+                    Text(
+                        "Downloading ${ask.what} requires approximately ${com.armsx.flashpoint.ui.sizeText(ask.bytes)} of additional space " +
+                            "(${com.armsx.flashpoint.ui.sizeText(ask.free)} free). Logos and screenshots come too. " +
+                            if (fits) "Continue?" else "There is not enough free space for it.",
+                    )
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = { vm.queueAll(ask.games) }, enabled = fits) { Text("Yes") }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = { vm.massAsk = null }) { Text("No") }
+                },
+            )
+        }
+        // Work that carries on wherever you are: a game info update and the Downloads queue,
+        // as small cards above the status line (each hidden on the tab that shows it in full).
+        Column(
+            Modifier.align(Alignment.BottomCenter).padding(16.dp).widthIn(max = 460.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            val tab = com.armsx.flashpoint.ui.ShellNav.current.value
+            val s = vm.sync
+            if (vm.dbReady && s?.running == true && tab != com.armsx.flashpoint.ui.Tab.CONFIG) {
+                ProgressCard(
+                    "Updating game info",
+                    s.phase + (if (s.total > 0) ": ${s.done} of ${s.total} games" else "") + (if (vm.syncEta.isNotEmpty()) ". ${vm.syncEta}" else ""),
+                    if (s.total > 0) s.done.toFloat() / s.total else null,
+                    action = "Cancel" to { vm.cancelSync() },
+                )
+            }
+            val q = com.armsx.flashpoint.ui.DownloadQueue
+            if (q.running && q.busy && tab != com.armsx.flashpoint.ui.Tab.DOWNLOADS) {
+                ProgressCard(
+                    "Downloading games",
+                    "${q.done + q.failures} of ${q.tasks.size}" + (if (q.speed > 0) ", ${com.armsx.flashpoint.ui.sizeText(q.speed)}/s" else ""),
+                    if (q.tasks.isNotEmpty()) (q.done + q.failures).toFloat() / q.tasks.size else null,
+                    action = "Show" to { com.armsx.flashpoint.ui.ShellNav.open.value = com.armsx.flashpoint.ui.Tab.DOWNLOADS },
+                )
+            }
+            if (vm.status.isNotBlank()) {
+                LaunchedEffect(vm.status) { delay(4000); vm.status = "" }
+                Box(Modifier.background(Color(0xEE111111)).padding(12.dp)) { Text(vm.status, color = Color.White) }
+            }
+        }
+    }
+}
+
+/** A background job's card: what it is, how far, a bar ([frac] null = still working it out) and a button. */
+@Composable
+private fun ProgressCard(title: String, line: String, frac: Float?, action: Pair<String, () -> Unit>) {
+    Column(
+        Modifier.padding(bottom = 8.dp).fillMaxWidth().background(Color(0xEE111111), androidx.compose.foundation.shape.RoundedCornerShape(6.dp)).padding(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(line, color = Color(0xFFBDBDC2), fontSize = 12.sp, maxLines = 2)
+            }
+            Spacer(Modifier.width(8.dp))
+            com.armsx.flashpoint.ui.Chip(action.first, on = false, onClick = action.second)
+        }
+        val bar = Modifier.padding(top = 6.dp).fillMaxWidth()
+        if (frac != null) {
+            androidx.compose.material3.LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, modifier = bar, color = Color(0xFF6CC63F), trackColor = Color(0xFF48484D))
+        } else {
+            androidx.compose.material3.LinearProgressIndicator(modifier = bar, color = Color(0xFF6CC63F), trackColor = Color(0xFF48484D))
         }
     }
 }

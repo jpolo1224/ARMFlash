@@ -15,6 +15,7 @@ class AppPrefs(ctx: Context) {
     private fun bool(key: String, def: Boolean) = Pref(key, mutableStateOf(p.getBoolean(key, def))) { k, v -> p.edit().putBoolean(k, v).apply() }
     private fun str(key: String, def: String) = Pref(key, mutableStateOf(p.getString(key, def)!!)) { k, v -> p.edit().putString(k, v).apply() }
     private fun strs(key: String, def: Set<String>) = Pref(key, mutableStateOf(p.getStringSet(key, def)!!.toSet())) { k, v -> p.edit().putStringSet(k, v).apply() }
+    private fun int(key: String, def: Int) = Pref(key, mutableStateOf(p.getInt(key, def))) { k, v -> p.edit().putInt(k, v).apply() }
 
     // Preferences
     val extremeGames = bool("extremeGames", false)
@@ -34,6 +35,13 @@ class AppPrefs(ctx: Context) {
 
     // Flashpoint
     val randomLibraries = strs("randomLibraries", setOf("arcade"))
+    // How often game info updates by itself, as the desktop's Automatic Metadata Updates:
+    // "never", "everyLaunch", "daily", "weekly", "monthly". Off by default, as there.
+    val automaticMetadataUpdates = str("automaticMetadataUpdates", "never")
+
+    // Downloads: games the queue fetches at once (1 to 12) and its speed limit in KB/s (0 = none).
+    val downloadWorkerCount = int("downloadWorkerCount", 4)
+    val downloadRateLimit = int("downloadRateLimit", 0)
 
     // Flash: "native" (Ruffle in Rust, Vulkan / OpenGL ES) or "web" (Ruffle's web build in the browser).
     val flashPlayer = str("flashPlayer", "native")

@@ -169,7 +169,32 @@ fun ConfigPage(vm: BrowseVm, onImport: () -> Unit) {
                 Switch(live, { live = it; lib.liveWeb = it })
             }
             GameInfoRow(vm)
+            val every = listOf("never" to "Never", "everyLaunch" to "Every Launch", "daily" to "Daily", "weekly" to "Weekly", "monthly" to "Monthly")
+            ConfigRow("Automatic Game Info Updates", "How often to update game info by itself, in the background when ARMFlash starts.") {
+                Picker(
+                    label = every.firstOrNull { it.first == p.automaticMetadataUpdates.value }?.second ?: "Never",
+                    on = false,
+                    options = every,
+                ) { p.automaticMetadataUpdates.value = it }
+            }
             Action("Import Database", "Replace the game database with a flashpoint.sqlite from a desktop install.", "Import", onImport)
+        }
+
+        Section("Downloads") {
+            var workers by remember { mutableStateOf(p.downloadWorkerCount.value.toFloat()) }
+            ConfigRow("Download Workers", "Games the Downloads queue fetches at once (1 to 12). Workers finish their current game before the count goes down.") {}
+            ArrowSlider(
+                workers, { workers = it }, valueRange = 1f..12f, step = 1f,
+                modifier = Modifier.widthIn(max = 500.dp), sliderModifier = Modifier.sliderPadKeys(),
+                onValueChangeFinished = { p.downloadWorkerCount.value = workers.toInt(); DownloadQueue.settingsChanged() },
+                valueText = "${workers.toInt()}",
+                onTyped = { n ->
+                    workers = n.toFloat().coerceIn(1f, 12f).let { kotlin.math.round(it) }
+                    p.downloadWorkerCount.value = workers.toInt(); DownloadQueue.settingsChanged()
+                },
+            )
+            Spacer(Modifier.height(8.dp))
+            RateLimitField(vm)
         }
 
         Section("Visuals") {

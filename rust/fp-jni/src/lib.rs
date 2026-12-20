@@ -101,3 +101,5 @@ jfn!(Java_com_armsx_flashpoint_core_FpCore_syncCancel() => { sync::cancel(); Ok(
 jfn!(Java_com_armsx_flashpoint_core_FpCore_randomGames(opts: JString), count: jint => core::random_games(&opts, count as i64));
 jfn!(Java_com_armsx_flashpoint_core_FpCore_optimize() => core::optimize());
 jfn!(Java_com_armsx_flashpoint_core_FpCore_clearPlaytime() => core::clear_playtime());
+jfn!(Java_com_armsx_flashpoint_core_FpCore_newestModified() => core::newest_modified());
+jfn!(Java_com_armsx_flashpoint_core_FpCore_missingDataSize(ids: JString) => core::missing_data_size(&ids));

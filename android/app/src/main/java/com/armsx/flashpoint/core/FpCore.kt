@@ -58,6 +58,8 @@ object FpCore {
     @JvmStatic private external fun randomGames(opts: String, count: Int): String
     @JvmStatic private external fun optimize(): String
     @JvmStatic private external fun clearPlaytime(): String
+    @JvmStatic private external fun newestModified(): String
+    @JvmStatic private external fun missingDataSize(ids: String): String
 
     private fun check(raw: String): JsonElement {
         val el = json.parseToJsonElement(raw)
@@ -175,6 +177,17 @@ object FpCore {
     fun clearPlaytimeData() {
         check(clearPlaytime())
     }
+
+    /** The newest game change in the database, or null (read through ARMFlash's own SQLite, see core.rs). */
+    fun newestChange(): String? =
+        (check(newestModified()) as? kotlinx.serialization.json.JsonObject)?.get("newest")
+            ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+            ?.takeIf { it.isNotBlank() }
+
+    /** Bytes of game data these games still need (not on disk). */
+    fun missingData(ids: List<String>): Long =
+        (check(missingDataSize(kotlinx.serialization.json.JsonArray(ids.map { kotlinx.serialization.json.JsonPrimitive(it) }).toString()))
+            as kotlinx.serialization.json.JsonObject)["bytes"]!!.let { (it as kotlinx.serialization.json.JsonPrimitive).content.toLong() }
 
     fun cancelSync() {
         check(syncCancel())

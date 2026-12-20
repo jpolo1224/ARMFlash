@@ -125,11 +125,13 @@ class BrowseVm(app: Application) : AndroidViewModel(app) {
         private set
     var details by mutableStateOf<Game?>(null)
         private set
-    val downloads = mutableStateMapOf<String, Download>()
+    /** Game id -> its download's progress, from Play or the Downloads queue. */
+    val downloads = DownloadQueue.progress
     var favorites by mutableStateOf(prefs.getStringSet("favorites", emptySet())!!.toSet())
         private set
 
     init {
+        DownloadQueue.init(app)
         if (library.hasDatabase()) openDatabase()
         resumeSync()
     }
@@ -147,6 +149,7 @@ class BrowseVm(app: Application) : AndroidViewModel(app) {
                 loadHomeRows()
                 loadGotd()
                 loadPlaylists()
+                autoUpdate()
                 // Home's count: the games ARMFlash offers, not every entry in the database. Last,
                 // so the screen does not wait for it.
                 dbGames = withContext(Dispatchers.IO) {
@@ -202,12 +205,12 @@ class BrowseVm(app: Application) : AndroidViewModel(app) {
         watchSync(update)
     }
 
-    /** The newest game change the database holds (its games' dateModified, as the server writes them). */
-    private fun newestInDatabase(): String? = runCatching {
-        android.database.sqlite.SQLiteDatabase.openDatabase(library.database.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY).use { db ->
-            db.rawQuery("SELECT max(dateModified) FROM game", null).use { c -> if (c.moveToFirst()) c.getString(0) else null }
-        }
-    }.getOrNull()?.takeIf { it.isNotBlank() }
+    /**
+     * The newest game change the database holds (its games' dateModified, as the server writes
+     * them). Read through the core's own SQLite: Android's opening the file beside it can clear
+     * the WAL index the core has mapped, and the next search crashes.
+     */
+    private fun newestInDatabase(): String? = runCatching { FpCore.newestChange() }.getOrNull()
 
     /**
      * A sync this launcher did not see through: still running (it carries on in the background
@@ -262,14 +265,65 @@ class BrowseVm(app: Application) : AndroidViewModel(app) {
         }
         st.lastUpdate?.let { prefs.edit().putString("lastSync", it).apply() }
         val today = java.time.LocalDate.now().toString()
-        prefs.edit().putString("lastChecked", today).apply()
+        prefs.edit().putString("lastChecked", today).putLong("lastCheckedAt", System.currentTimeMillis()).apply()
         lastChecked = today
-        openDatabase()
-        if (update) status = when (val n = st.done) {
+        // A new database opens as at start-up. An update (often automatic, while you browse)
+        // refreshes the lists and counts in place: no reopening, and the Random Picks stay.
+        if (!update) openDatabase() else if (st.changed > 0L) reloadAfterUpdate()
+        if (update) status = when (val n = st.changed) {
             0L -> "Game info is up to date."
             1L -> "Game info updated: 1 game."
             else -> "Game info updated: $n games."
         }
+    }
+
+    /** After a game info update: platforms, featured, the open list, Home's rows and count, playlists. */
+    private fun reloadAfterUpdate() {
+        loadPlatforms()
+        loadFeatured()
+        refresh(immediate = true)
+        loadHomeRows()
+        loadPlaylists()
+        viewModelScope.launch {
+            dbGames = withContext(Dispatchers.IO) {
+                runCatching { FpCore.total(SearchOpts(library = "arcade", platforms = OFFERED_PLATFORMS)) }.getOrDefault(dbGames)
+            }
+        }
+    }
+
+    /**
+     * Automatic Metadata Updates (Config): once each time ARMFlash starts, an update of game info
+     * when the setting says one is due, as the desktop launcher does at start-up. It runs in
+     * the background like Update Game Info, its progress shown wherever you are.
+     */
+    private fun autoUpdate() {
+        if (autoUpdateChecked) return
+        autoUpdateChecked = true
+        val every = prefs2.automaticMetadataUpdates.value
+        if (!updateDue(every)) return
+        viewModelScope.launch {
+            val st = withContext(Dispatchers.IO) { runCatching { FpCore.sync() }.getOrNull() }
+            if (st?.running == true || sync?.running == true) return@launch
+            android.util.Log.i("ARMFlash", "Automatic game info update ($every, last checked ${lastChecked.ifBlank { "never" }})")
+            syncDatabase()
+        }
+    }
+
+    /** The desktop's rule: due a day, a week or a month after the last update ("never" and "everyLaunch" aside). */
+    private fun updateDue(every: String): Boolean {
+        if (every == "never") return false
+        if (every == "everyLaunch") return true
+        val at = prefs.getLong("lastCheckedAt", 0L)
+        val last = if (at > 0) java.time.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(at), java.time.ZoneId.systemDefault())
+        else lastChecked.takeIf { it.isNotBlank() }?.let { runCatching { java.time.LocalDate.parse(it).atStartOfDay() }.getOrNull() }
+            ?: return true
+        val next = when (every) {
+            "daily" -> last.plusDays(1)
+            "weekly" -> last.plusWeeks(1)
+            "monthly" -> last.plusMonths(1)
+            else -> return false
+        }
+        return !java.time.LocalDateTime.now().isBefore(next)
     }
 
     private fun timeLeft(secs: Long): String = when {
@@ -495,6 +549,70 @@ class BrowseVm(app: Application) : AndroidViewModel(app) {
         }
         return baseOpts()
     }
+
+    /** Flashpoint 14.2's "Download Playlist Entries" and "Download Results", asked about first. */
+    class MassAsk(val what: String, val games: List<Pair<String, String>>, val bytes: Long, val free: Long)
+    var massAsk by mutableStateOf<MassAsk?>(null)
+    /** Working out the size of a playlist or results before asking. */
+    var massSizing by mutableStateOf(false)
+        private set
+
+    /** The grid's results as they are (search, shelf, platform), or every entry of [p], into the queue. */
+    fun downloadAll(p: com.armsx.flashpoint.data.Playlist? = null) = viewModelScope.launch {
+        if (massSizing) return@launch
+        massSizing = true
+        try {
+            val what = if (p != null) "this playlist" else "these search results"
+            status = "Calculating the download size of $what..."
+            val q = if (p != null) "" else query
+            val o = if (p != null) SearchOpts(ids = p.gameIds.ifEmpty { listOf("-") }, order = "CUSTOM", tagBlacklist = tagBlacklist(), platforms = OFFERED_PLATFORMS) else opts()
+            val (games, bytes, imagesMissing) = withContext(Dispatchers.IO) {
+                val all = collectAll(q, o)
+                val bytes = missingBytes(all)
+                // Nothing to fetch but images: as on the desktop, only worth queueing if some are missing.
+                Triple(all, bytes, bytes == 0L && all.any { !DownloadQueue.hasImages(library, it.id) })
+            }
+            status = ""
+            when {
+                games.isEmpty() -> status = "There is nothing here to download."
+                bytes > 0 -> massAsk = MassAsk(what, games.map { it.id to it.title }, bytes, withContext(Dispatchers.IO) { library.games.apply { mkdirs() }.usableSpace })
+                imagesMissing -> queueAll(games.map { it.id to it.title })
+                else -> status = "All content for $what is already on this device."
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            status = "Could not work out the download: ${e.message}"
+        } finally {
+            massSizing = false
+        }
+    }
+
+    fun queueAll(games: List<Pair<String, String>>) {
+        massAsk = null
+        val n = DownloadQueue.add(games)
+        status = if (n == 1) "Added 1 game to the download queue." else "Added $n games to the download queue."
+    }
+
+    private class Entry(val id: String, val title: String)
+
+    /** Every game a search finds, a page at a time, kept small (a search can find 200,000). */
+    private fun collectAll(q: String, o: SearchOpts): List<Entry> {
+        val size = 1000
+        val idx = FpCore.index(q, o, size)
+        val out = ArrayList<Entry>(idx.total.toInt().coerceAtMost(250_000))
+        var p = 0
+        while (p == 0 || p - 1 < idx.marks.size) {
+            val page = FpCore.page(q, o.copy(after = if (p == 0) null else idx.marks[p - 1]), size)
+            if (page.isEmpty()) break
+            page.forEach { out += Entry(it.id, it.title) }
+            p++
+        }
+        return out
+    }
+
+    /** The game data these games still need, from the database's sizes (the desktop's estimate). */
+    private fun missingBytes(games: List<Entry>): Long = if (games.isEmpty()) 0 else FpCore.missingData(games.map { it.id })
 
     private fun baseOpts() = SearchOpts(
         // Every shelf stays inside its tab: Installed on Animations lists installed animations only.
@@ -874,6 +992,8 @@ class BrowseVm(app: Application) : AndroidViewModel(app) {
         private set
 
     companion object {
+        /** Automatic Metadata Updates is looked at once per start of the app, not per screen. */
+        private var autoUpdateChecked = false
 
         /** Game id -> the game whose pack serves its online parts. */
         private val COMPANION_PACKS = mapOf(

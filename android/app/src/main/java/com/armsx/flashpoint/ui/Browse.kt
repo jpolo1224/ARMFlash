@@ -148,10 +148,11 @@ private fun Sidebar(vm: BrowseVm, modifier: Modifier, onPicked: () -> Unit = {})
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { managing = null },
             title = { Text(p.title) },
-            text = { Text("Export saves it as a Flashpoint playlist file (.json), which desktop Flashpoint and ARMFlash's Import Playlist read.") },
+            text = { Text("Download gets every game in it, with logos and screenshots, in the Downloads tab. Export saves it as a Flashpoint playlist file (.json), which desktop Flashpoint and ARMFlash's Import Playlist read.") },
             confirmButton = {
                 Row {
                     androidx.compose.material3.TextButton(onClick = { managing = null; deleting = p }, modifier = Modifier.padFocus(RoundedCornerShape(20.dp))) { Text("Delete") }
+                    androidx.compose.material3.TextButton(onClick = { managing = null; vm.downloadAll(p) }, modifier = Modifier.padFocus(RoundedCornerShape(20.dp))) { Text("Download") }
                     androidx.compose.material3.TextButton(
                         onClick = { managing = null; exporting = p; exporter.launch(p.title.replace(Regex("[\\\\/:*?\"<>|]"), "_") + ".json") },
                         modifier = Modifier.padFocus(RoundedCornerShape(20.dp)),
@@ -297,6 +298,10 @@ private fun TopBar(vm: BrowseVm, onMenu: (() -> Unit)?, onConfig: () -> Unit) {
                 val total = vm.index?.total
                 if (total != null) Text("Results: $total", color = Fp.TextDim, fontSize = 13.sp, modifier = Modifier.padding(8.dp))
             }
+            // Flashpoint 14.2's Download Results: everything listed, into the Downloads queue.
+            if ((vm.index?.total ?: 0L) > 0L && !(vm.shelf == Shelf.MY_GAMES && vm.playlist == null)) item {
+                Chip(if (vm.massSizing) "Working out the size..." else "Download Results", false) { vm.downloadAll() }
+            }
         }
     }
 }
@@ -315,7 +320,7 @@ fun Chip(label: String, on: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun <T> Picker(label: String, on: Boolean, options: List<Pair<T, String>>, onPick: (T) -> Unit) {
+fun <T> Picker(label: String, on: Boolean, options: List<Pair<T, String>>, onPick: (T) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         Chip("$label ▾", on) { open = true }

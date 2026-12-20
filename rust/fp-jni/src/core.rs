@@ -119,6 +119,14 @@ fn sortable(s: Option<&str>) -> GameSearchSortable {
 fn ensure_tag_filter(fp: &FlashpointArchive, tags: &[String], hide: &[String]) {
     static FILL: Mutex<Option<(String, rusqlite::Connection)>> = Mutex::new(None);
     let mut conn = FILL.lock().unwrap_or_else(|p| p.into_inner());
+    // While a game info update runs, every change it applies marks the table dirty, and each
+    // search refilled all of it (seconds of writing on 200,000 games). That held the database
+    // long enough for the update's own writes to give up ("database is locked"). Searches keep
+    // the table they have until the update ends; games it adds stay out of filtered lists
+    // meanwhile (never Extreme ones in), and the first search after it refills the table once.
+    if crate::sync::running() && tag_filter_built(fp) {
+        return;
+    }
     let mut f = flashpoint_archive::game::search::GameSearch::default();
     f.with_tag_filter = Some(tags.to_vec());
     if let Err(err) = rt().block_on(fp.new_tag_filter_index(&mut f)) {
@@ -143,6 +151,14 @@ fn ensure_tag_filter(fp: &FlashpointArchive, tags: &[String], hide: &[String]) {
             }
         }
     }
+}
+
+/// The tag filter table has been filled before (for some tags), so a search can use it as it is.
+fn tag_filter_built(_fp: &FlashpointArchive) -> bool {
+    side_connection()
+        .and_then(|c| c.query_row("SELECT count(*) FROM tag_filter_index_info", [], |r| r.get::<_, i64>(0)).map_err(e))
+        .map(|n| n > 0)
+        .unwrap_or(false)
 }
 
 fn build_search(fp: &FlashpointArchive, input: &str, opts: &SearchOpts, limit: i64) -> flashpoint_archive::game::search::GameSearch {
@@ -313,14 +329,49 @@ pub fn clear_playtime() -> Res {
 /// starts (add_playtime with 0 s), so one that crashes or is swiped away still shows in Play
 /// History. flashpoint-archive's own call always counts a play, hence this one UPDATE.
 pub fn add_seconds(game_id: &str, seconds: i64) -> Res {
+    let conn = side_connection()?;
+    conn.execute("UPDATE game SET playtime = playtime + ?1 WHERE id = ?2", rusqlite::params![seconds, game_id]).map_err(e)?;
+    Ok("{}".into())
+}
+
+/// A connection of its own to the open database, through this library's SQLite. Android's own
+/// SQLite must never open the file while this one has it: the two don't see each other's
+/// locks, and Android's closing can clear the WAL index this one has mapped (a SIGBUS in the
+/// next search).
+fn side_connection() -> Result<rusqlite::Connection, String> {
     let path = db_path().read().map_err(|_| "lock poisoned")?.clone();
     if path.is_empty() {
         return Err("no database loaded".into());
     }
     let conn = rusqlite::Connection::open(&path).map_err(e)?;
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
-    conn.execute("UPDATE game SET playtime = playtime + ?1 WHERE id = ?2", rusqlite::params![seconds, game_id]).map_err(e)?;
-    Ok("{}".into())
+    Ok(conn)
+}
+
+/// The newest game change in the database (its games' dateModified as the server wrote them),
+/// where a game info update picks up when no earlier update left its own mark.
+pub fn newest_modified() -> Res {
+    let conn = side_connection()?;
+    let newest: Option<String> = conn.query_row("SELECT max(dateModified) FROM game", [], |r| r.get(0)).map_err(e)?;
+    Ok(json!({ "newest": newest }).to_string())
+}
+
+/// The game data these games (a JSON list of ids) still need: their active data's sizes where
+/// it is not on disk (presentOnDisk, as Installed and the desktop's estimate read it).
+pub fn missing_data_size(ids_json: &str) -> Res {
+    let ids: Vec<String> = serde_json::from_str(ids_json).map_err(e)?;
+    let conn = side_connection()?;
+    let mut bytes: i64 = 0;
+    for chunk in ids.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT coalesce(sum(d.size), 0) FROM game g JOIN game_data d ON d.id = g.activeDataId \
+             WHERE d.presentOnDisk = 0 AND g.id IN ({marks})"
+        );
+        let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(chunk.iter()), |r| r.get(0)).map_err(e)?;
+        bytes += n;
+    }
+    Ok(json!({ "bytes": bytes }).to_string())
 }
 
 pub fn add_playtime(game_id: &str, seconds: i64) -> Res {

@@ -54,7 +54,7 @@ import com.armsx.flashpoint.core.Game
 
 /** The desktop launcher's top tabs. Help opens the online manual, as on desktop. */
 /** The launcher's tabs. Animations lists Flashpoint's Flash animations (its Theatre library). */
-enum class Tab(val label: String) { HOME("Home"), NEWS("News"), GAMES("Games"), ANIMATIONS("Animations"), LOGS("Logs"), CONFIG("Config"), HELP("Help"), ABOUT("About") }
+enum class Tab(val label: String) { HOME("Home"), NEWS("News"), GAMES("Games"), ANIMATIONS("Animations"), DOWNLOADS("Downloads"), LOGS("Logs"), CONFIG("Config"), HELP("Help"), ABOUT("About") }
 
 /** LB / RB on a controller: step through the launcher's tabs (set by MainActivity). */
 object ShellNav {
@@ -62,6 +62,10 @@ object ShellNav {
     val tick = androidx.compose.runtime.mutableIntStateOf(0)
     var dir = 1
     fun step(d: Int) { dir = d; tick.intValue++ }
+    /** The tab that is open (progress cards hide on the tab that shows the same thing). */
+    val current = androidx.compose.runtime.mutableStateOf(Tab.HOME)
+    /** A tab to open from outside the tab row (a progress card's tap). */
+    val open = androidx.compose.runtime.mutableStateOf<Tab?>(null)
 }
 
 const val MANUAL_URL = "https://flashpointproject.github.io/manual/"
@@ -79,6 +83,13 @@ fun Shell(vm: BrowseVm, onPlay: (Game) -> Unit, configPage: @Composable () -> Un
         }
     }
     androidx.activity.compose.BackHandler(enabled = tab != Tab.HOME && vm.selected == null) { tab = Tab.HOME }
+    LaunchedEffect(tab) { ShellNav.current.value = tab }
+    LaunchedEffect(ShellNav.open.value) {
+        val t = ShellNav.open.value ?: return@LaunchedEffect
+        ShellNav.open.value = null
+        vm.clearSelection()
+        go(t)
+    }
     // Bumped by LB / RB, so the highlight follows to the newly opened tab.
     var padTabSwitch by remember { mutableStateOf(0) }
     // LB / RB: previous / next tab, wrapping round; Help (which opens the manual) is skipped.
@@ -131,6 +142,7 @@ fun Shell(vm: BrowseVm, onPlay: (Game) -> Unit, configPage: @Composable () -> Un
                 Tab.HOME -> HomePage(vm, onPlay, go = ::go)
                 Tab.GAMES, Tab.ANIMATIONS -> BrowseScreen(vm, onPlay, onConfig = { tab = Tab.CONFIG })
                 Tab.NEWS -> NewsPage()
+                Tab.DOWNLOADS -> DownloadsPage(vm)
                 Tab.LOGS -> LogsPage()
                 Tab.CONFIG -> configPage()
                 Tab.ABOUT -> aboutPage()

@@ -101,6 +101,8 @@ data class SyncStatus(
     val running: Boolean = false,
     val phase: String = "",
     val done: Long = 0,
+    /** Games that changed since the last update (done can include the last update's newest again). */
+    val changed: Long = 0,
     val total: Long = 0,
     /** Bytes downloaded so far, as they came over the network. */
     val bytes: Long = 0,

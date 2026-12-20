@@ -31,6 +31,9 @@ fn progress() -> &'static Mutex<Progress> {
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicI64 = AtomicI64::new(0);
+/// Games changed since the last update. The server's `after` includes the last update's own
+/// newest game, so every update fetches that one again; it is not counted as a change.
+static CHANGED: AtomicI64 = AtomicI64::new(0);
 static TOTAL: AtomicI64 = AtomicI64::new(0);
 /// Bytes downloaded so far (as sent, gzipped), for the progress readout.
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -46,12 +49,18 @@ pub fn status() -> Res {
         "running": RUNNING.load(Ordering::SeqCst),
         "phase": p.phase,
         "done": DONE.load(Ordering::SeqCst),
+        "changed": CHANGED.load(Ordering::SeqCst),
         "total": TOTAL.load(Ordering::SeqCst),
         "bytes": BYTES.load(Ordering::SeqCst),
         "failure": p.error,
         "lastUpdate": p.last_update,
     })
     .to_string())
+}
+
+/// A sync is applying changes now.
+pub fn running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
 }
 
 pub fn cancel() {
@@ -121,6 +130,7 @@ pub fn start(base: &str, after: &str) -> Res {
     }
     CANCEL.store(false, Ordering::SeqCst);
     DONE.store(0, Ordering::SeqCst);
+    CHANGED.store(0, Ordering::SeqCst);
     TOTAL.store(0, Ordering::SeqCst);
     BYTES.store(0, Ordering::SeqCst);
     *progress().lock().unwrap() = Progress { phase: "Starting".into(), ..Default::default() };
@@ -211,8 +221,10 @@ fn run(base: &str, after: &str) -> Result<String, String> {
             }
         }
         let n = res.games.len() as i64;
+        let changed = res.games.iter().filter(|g| later(&g.date_modified, after)).count() as i64;
         with(&|fp| rt().block_on(fp.update_apply_games(&res, OWNER)).map_err(|e| e.to_string()))?;
         DONE.fetch_add(n, Ordering::SeqCst);
+        CHANGED.fetch_add(changed, Ordering::SeqCst);
     }
 
     phase("Removed games");
@@ -224,8 +236,13 @@ fn run(base: &str, after: &str) -> Result<String, String> {
     let redirects: Vec<GameRedirect> = raw.into_iter().map(|r| GameRedirect { source_id: r.source_id, dest_id: r.id }).collect();
     with(&|fp| rt().block_on(fp.update_apply_redirects(redirects.clone())).map_err(|e| e.to_string()))?;
 
-    phase("Optimizing");
-    with(&|fp| rt().block_on(fp.optimize_database()).map_err(|e| e.to_string()))?;
+    // ANALYZE, REINDEX and VACUUM over the whole database take minutes on a phone. Worth it after
+    // a big catch-up (fresh statistics for searches); a routine update of a few games skips it,
+    // like the desktop launcher, which optimizes only from Config's Optimize Database.
+    if CHANGED.load(Ordering::SeqCst) >= 1000 {
+        phase("Optimizing");
+        with(&|fp| rt().block_on(fp.optimize_database()).map_err(|e| e.to_string()))?;
+    }
     Ok(last)
 }
 

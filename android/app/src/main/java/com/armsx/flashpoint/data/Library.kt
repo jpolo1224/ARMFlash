@@ -177,11 +177,11 @@ class Library(private val ctx: Context) {
      * Download a data pack the way the launcher does: to `<name>.temp`, check SHA-256,
      * move into Data/Games, then record it in the database.
      */
-    fun download(gd: GameData, progress: (done: Long, total: Long) -> Unit): File {
+    fun download(gd: GameData, gate: Gate? = null, progress: (done: Long, total: Long) -> Unit): File {
         var last: IOException? = null
         for (base in listOf(gameDataSource, MIRROR_GAME_DATA_SOURCE).distinct()) {
             try {
-                return downloadFrom(base, gd, progress)
+                return downloadFrom(base, gd, gate, progress)
             } catch (e: IOException) {
                 last = e
             }
@@ -189,10 +189,25 @@ class Library(private val ctx: Context) {
         throw last ?: IOException("no game data source")
     }
 
+    /**
+     * The Downloads queue's hold on a download: [pass] gets each chunk as it arrives, and sleeps
+     * to keep to the speed limit, or throws [Stopped] when the queue is stopped.
+     */
+    fun interface Gate { fun pass(bytes: Int) }
+
+    /** The Downloads queue was stopped: not a failure, the download picks up where it was. */
+    class Stopped : java.util.concurrent.CancellationException("Stopped")
+
+    /** One download per file at a time: the queue and Play asking for the same game wait for each other. */
+    private val fileLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
     /** A download of this data was started and not finished (it resumes). */
     fun hasPartial(gd: GameData): Boolean = File(games, fileName(gd) + ".temp").isFile
 
-    private fun downloadFrom(base: String, gd: GameData, progress: (done: Long, total: Long) -> Unit): File {
+    private fun downloadFrom(base: String, gd: GameData, gate: Gate?, progress: (done: Long, total: Long) -> Unit): File =
+        synchronized(fileLocks.computeIfAbsent(fileName(gd)) { Any() }) { downloadLocked(base, gd, gate, progress) }
+
+    private fun downloadLocked(base: String, gd: GameData, gate: Gate?, progress: (done: Long, total: Long) -> Unit): File {
         val dest = File(games, fileName(gd))
         if (dest.isFile) return dest
         val tmp = File(games, dest.name + ".temp")
@@ -200,11 +215,14 @@ class Library(private val ctx: Context) {
         // The archive's server throttles each connection (64 MB took two minutes on one and
         // nine seconds on four), so anything big comes down in ranges over several at once,
         // resuming where it stopped. A one-byte range asks for the size and whether ranges work.
+        // The Downloads queue uses one connection per game, as the desktop launcher's does: it
+        // already fetches several games at once. A download Play started and left part-way
+        // carries on in its ranges.
         val (total, ranges) = probe(url) ?: (gd.size to false)
-        if (ranges && total >= SEGMENTED_FROM) {
+        if (ranges && total >= SEGMENTED_FROM && (gate == null || partsFile(tmp).isFile)) {
             segmented(url, tmp, total, progress)
         } else {
-            single(url, tmp, total.takeIf { it > 0 } ?: gd.size, progress)
+            single(url, tmp, total.takeIf { it > 0 } ?: gd.size, ranges, gate, progress)
         }
         progress(total, total)
         if (gd.sha256.isNotBlank()) {
@@ -242,27 +260,37 @@ class Library(private val ctx: Context) {
         }
     }
 
-    /** One connection, start to end (small files, or a server without ranges). */
-    private fun single(url: URL, tmp: File, total: Long, progress: (Long, Long) -> Unit) {
-        val c = connect(url, null)
+    /**
+     * One connection, start to end (small files, a server without ranges, or the Downloads
+     * queue). A queue download that was stopped or cut off continues from where it got to.
+     */
+    private fun single(url: URL, tmp: File, total: Long, ranges: Boolean, gate: Gate?, progress: (Long, Long) -> Unit) {
+        val from = if (gate != null && ranges && tmp.isFile && tmp.length() in 1 until total) tmp.length() else 0L
+        val c = connect(url, if (from > 0) "$from-" else null)
         try {
-            if (c.responseCode != 200) throw IOException("HTTP ${c.responseCode} for $url")
+            val code = c.responseCode
+            val append = from > 0 && code == 206
+            if (code != 200 && !append) throw IOException("HTTP $code for $url")
             c.inputStream.use { input ->
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(1 shl 18)
-                    var done = 0L
+                java.io.FileOutputStream(tmp, append).use { out ->
+                    val buf = ByteArray(1 shl 16)
+                    var done = if (append) from else 0L
                     var last = 0L
+                    // The queue's bars move often enough to see under a speed limit.
+                    val every = if (gate != null) 64L shl 10 else 1L shl 20
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
                         out.write(buf, 0, n)
                         done += n
-                        if (done - last > (1 shl 20)) { progress(done, total); last = done }
+                        gate?.pass(n)
+                        if (done - last > every) { progress(done, total); last = done }
                     }
                 }
             }
         } catch (e: IOException) {
-            tmp.delete()
+            // The queue keeps what it has to continue from; the checksum catches a bad file.
+            if (gate == null) tmp.delete()
             throw e
         } finally {
             c.disconnect()
