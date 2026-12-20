@@ -75,9 +75,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private val vm: BrowseVm by viewModels()
+    private var tvWatch: android.hardware.display.DisplayManager.DisplayListener? = null
 
     override fun onDestroy() {
         alive--
+        tvWatch?.let { com.armsx.flashpoint.tv.TvMode.unwatch(this, it) }
         super.onDestroy()
     }
 
@@ -100,6 +102,8 @@ class MainActivity : ComponentActivity() {
         }
         vm.pendingGame = Frontend.gameId(this, intent)
         intent.getStringExtra("status")?.let { vm.status = it }
+        // TV mode: a TV or monitor plugged in takes the library (and the games started from it).
+        tvWatch = com.armsx.flashpoint.tv.TvMode.watch(this) { playing != null }
     }
 
     override fun onStart() {
@@ -143,11 +147,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.armsx.flashpoint.tv.TvMode.libraryResumed(this)
+        com.armsx.flashpoint.tv.TvMode.refresh(this, playing != null)
         // Playtime of games that ended without coming back here (closed by Android, crashed).
         vm.collectPlaytime()
     }
 
+    override fun onPause() {
+        com.armsx.flashpoint.tv.TvMode.libraryPaused(this)
+        super.onPause()
+    }
+
     override fun onStop() {
+        // A window TV mode replaced: the new one (on the other screen) has the music now.
+        if (com.armsx.flashpoint.tv.TvMode.isReplaced(this)) { super.onStop(); return }
         UiMusic.pause()
         com.armsx.flashpoint.discord.DiscordPresence.setForeground(false)
         super.onStop()

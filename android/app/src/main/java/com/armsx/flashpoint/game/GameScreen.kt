@@ -50,6 +50,7 @@ class GameScreen(private val act: Activity, private val overlay: OverlayState, p
     }
 
     fun onResume() {
+        com.armsx.flashpoint.tv.TvMode.gameResumed(act)
         SleepWake.onResume()
         overlay.padConnected = gamepadAttached()
         PauseMusic.setForeground(true, act, overlay.menu)
@@ -58,6 +59,7 @@ class GameScreen(private val act: Activity, private val overlay: OverlayState, p
     }
 
     fun onPause() {
+        com.armsx.flashpoint.tv.TvMode.gamePaused(act)
         // Final when the game is closing: the launcher adds it as soon as it is back.
         playtime.write(final = act.isFinishing)
         SleepWake.onPause(act)
@@ -69,6 +71,7 @@ class GameScreen(private val act: Activity, private val overlay: OverlayState, p
     }
 
     fun onDestroy() {
+        com.armsx.flashpoint.tv.TvMode.gameDestroyed(act)
         playtime.write(final = true)
         handler.removeCallbacks(playtimeTick)
         handler.removeCallbacks(census)

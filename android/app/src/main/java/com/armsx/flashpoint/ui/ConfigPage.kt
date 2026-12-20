@@ -121,6 +121,11 @@ fun ConfigPage(vm: BrowseVm, onImport: () -> Unit) {
                     Chip("Games", p.defaultOpeningPage.value == "games") { p.defaultOpeningPage.value = "games" }
                 }
             }
+            val tvCtx = androidx.compose.ui.platform.LocalContext.current
+            var tv by remember { mutableStateOf(com.armsx.flashpoint.tv.TvMode.enabled(tvCtx)) }
+            ConfigRow("TV Mode", "When a TV or monitor is connected, ARMFlash moves to it and your controllers play there, with this screen as a touchpad in games. When off, the TV shows this screen as usual.") {
+                Switch(tv, { tv = it; com.armsx.flashpoint.tv.TvMode.setEnabled(tvCtx, it) })
+            }
         }
 
         Section("On Demand Images") {

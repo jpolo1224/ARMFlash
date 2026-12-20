@@ -69,14 +69,14 @@
         <activity
             android:name=".MainActivity"
             android:exported="false"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:windowSoftInputMode="adjustResize" />
 
         <activity
             android:name=".game.GameActivity"
             android:exported="false"
             android:process=":game"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:theme="@style/Theme.Fp.Game" />
 
         <!-- Recently played games for companion apps, opt-in per app (ARMSX2's provider). -->
@@ -101,7 +101,7 @@
             android:name=".win.WinActivity"
             android:exported="false"
             android:process=":game"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:theme="@style/Theme.Fp.Game" />
 
         <!-- Starts a game again in a new process (a GPU driver or graphics API change). -->
@@ -111,6 +111,24 @@
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- TV mode: the handheld's screen while ARMFlash is on a TV, passing the controllers on
+             (one per process: the library's here, a game's in :game). Tasks of their own. -->
+        <activity
+            android:name=".tv.TvRemoteActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.tvremote"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:theme="@style/Theme.Fp.Game" />
+        <activity
+            android:name=".tv.GameTvRemoteActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:process=":game"
+            android:taskAffinity="${applicationId}.tvremote.game"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:theme="@style/Theme.Fp.Game" />
 
         <!-- Native Flash (Ruffle). GameActivity loads libfpruffle.so and runs its android_main. -->
         <activity
