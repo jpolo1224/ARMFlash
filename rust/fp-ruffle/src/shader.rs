@@ -323,6 +323,11 @@ fn surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter, (width, heig
 
 impl ShaderTarget {
     pub fn new(surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter, size: (u32, u32), device: &wgpu::Device) -> Self {
+        // wgpu marks the device lost without a word, and the game then fails at its next upload;
+        // say why, and from where, when it happens.
+        device.set_device_lost_callback(|reason, message| {
+            log::error!("GPU device lost ({reason:?}): {message}\n{}", crate::backtrace_text());
+        });
         let config = surface_config(&surface, adapter, size);
         surface.configure(device, &config);
         Self {

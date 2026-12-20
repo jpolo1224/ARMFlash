@@ -501,7 +501,12 @@ async fn run(app: AndroidApp) {
                     FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // Let wgpu free what finished GPU work no longer needs, every frame.
                     if let Some(r) = <dyn Any>::downcast_mut::<WgpuRenderBackend<ShaderTarget>>(player.renderer_mut()) {
-                        let _ = r.descriptors().device.poll(wgpu::PollType::Poll);
+                        if let Err(e) = r.descriptors().device.poll(wgpu::PollType::Poll) {
+                            static POLL_ERRORS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if POLL_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                                log::error!("GPU poll failed: {e}");
+                            }
+                        }
                         // Frame generation lost its window or device: wgpu presents again.
                         if r.target().frame_gen_broken() {
                             r.target().update_frame_gen(r.descriptors(), native_window.as_ref(), None);
@@ -822,6 +827,38 @@ pub unsafe extern "C" fn Java_com_armsx_flashpoint_game_RuffleActivity_nativeVol
         .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// The calling thread's stack as offsets into each library ("libfpruffle.so+0x1a2b3c"). The APK's
+/// copy of the library has no symbols, so frame names would all read "<unknown>"; an offset is
+/// turned into a source line with `addr2line -Cfie symbols/<commit>/libfpruffle.so <offset - 1>`.
+pub(crate) fn backtrace_text() -> String {
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const std::ffi::c_char,
+        fbase: *mut std::ffi::c_void,
+        sname: *const std::ffi::c_char,
+        saddr: *mut std::ffi::c_void,
+    }
+    extern "C" {
+        fn dladdr(addr: *const std::ffi::c_void, info: *mut DlInfo) -> std::ffi::c_int;
+    }
+    let mut out = String::new();
+    let mut n = 0;
+    backtrace::trace(|frame| {
+        let ip = frame.ip() as usize;
+        let mut info = DlInfo { fname: std::ptr::null(), fbase: std::ptr::null_mut(), sname: std::ptr::null(), saddr: std::ptr::null_mut() };
+        if unsafe { dladdr(ip as *const _, &mut info) } != 0 && !info.fbase.is_null() && !info.fname.is_null() {
+            let path = unsafe { std::ffi::CStr::from_ptr(info.fname) }.to_string_lossy();
+            let lib = path.rsplit('/').next().unwrap_or(&path).to_string();
+            out += &format!("  {n:2}: {lib}+{:#x}\n", ip - info.fbase as usize);
+        } else {
+            out += &format!("  {n:2}: {ip:#x}\n");
+        }
+        n += 1;
+        n < 64
+    });
+    out
+}
+
 pub fn with_activity<T>(app: &AndroidApp, f: impl FnOnce(&mut Env, &JObject) -> T) -> jni::errors::Result<T> {
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_raw = app.activity_as_ptr() as jobject;
@@ -849,7 +886,7 @@ pub unsafe extern "C" fn Java_com_armsx_flashpoint_game_RuffleActivity_nativeIni
         }
         panic::set_hook(Box::new(|info| {
             let thread = thread::current();
-            log::error!(target: "panic", "thread '{}' {}\n{:?}", thread.name().unwrap_or("?"), info, backtrace::Backtrace::new());
+            log::error!(target: "panic", "thread '{}' {}\n{}", thread.name().unwrap_or("?"), info, backtrace_text());
         }));
         JavaInterface::init(env, &class);
         Ok(())

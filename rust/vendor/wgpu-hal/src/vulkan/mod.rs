@@ -1671,6 +1671,7 @@ fn map_pipeline_err(err: vk::Result) -> crate::DeviceError {
 /// Returns [`crate::DeviceError::Unexpected`] or panics if the `internal_error_panic`
 /// feature flag is enabled.
 fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
+    report_device_error(_err, "unexpected");
     #[cfg(feature = "internal_error_panic")]
     panic!("Unexpected Vulkan error: {_err:?}");
 
@@ -1680,12 +1681,23 @@ fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
 
 /// Returns [`crate::DeviceError::OutOfMemory`].
 fn get_oom_err(_err: vk::Result) -> crate::DeviceError {
+    report_device_error(_err, "out of memory");
     crate::DeviceError::OutOfMemory
+}
+
+/// ARMFlash: wgpu-core turns most of these errors into a lost device without logging the Vulkan
+/// result behind it, so name it here (the first few only).
+fn report_device_error(err: vk::Result, kind: &str) {
+    static REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        log::error!("ARMFlash: Vulkan returned {err:?} ({kind})");
+    }
 }
 
 /// Returns [`crate::DeviceError::Lost`] or panics if the `device_lost_panic`
 /// feature flag is enabled.
 fn get_lost_err() -> crate::DeviceError {
+    report_device_error(vk::Result::ERROR_DEVICE_LOST, "device lost");
     #[cfg(feature = "device_lost_panic")]
     panic!("Device lost");
 
