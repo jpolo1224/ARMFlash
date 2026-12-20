@@ -45,37 +45,7 @@ open class TvRemoteActivity : Activity() {
                 .minByOrNull { kotlin.math.abs(it.refreshRate - tvHz) }
                 ?.let { m -> window.attributes = window.attributes.also { it.preferredDisplayModeId = m.modeId } }
         }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.BLACK)
-        }
-        root.addView(TextView(this).apply {
-            text = "ARMFlash is on your TV"
-            setTextColor(Color.WHITE)
-            textSize = 22f
-            gravity = Gravity.CENTER
-        })
-        root.addView(TextView(this).apply {
-            text = if (forGame) "Your controllers play there. Touch this screen to point and tap on the TV picture."
-            else "Your controllers play there. Unplug the TV to bring ARMFlash back."
-            setTextColor(Color.argb(170, 255, 255, 255))
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setPadding(48, 24, 48, 0)
-        })
-        // A way back that needs no cable: TV mode off, the library on this screen again. Not in a
-        // game: the whole screen is the game's touchpad there, and the library moves when it ends.
-        if (!forGame) {
-            root.addView(android.widget.Button(this).apply {
-                text = "Play on this screen"
-                setOnClickListener {
-                    TvMode.playOnHandheld(this@TvRemoteActivity)
-                    finish()
-                }
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 48 })
-        }
-        setContentView(root)
+        setContentView(remoteScreen(this, forGame))
         // Nothing left on the TV (unplugged, or the game ended): this screen goes.
         listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(id: Int) {}
@@ -111,16 +81,10 @@ open class TvRemoteActivity : Activity() {
             val decor = a.window.decorView
             if (decor.findFocus() != null) return
             val content = decor.findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
-            val v = firstFocusable(content) ?: return
+            val v = TvMode.firstFocusable(content) ?: return
             v.isFocusableInTouchMode = true
             v.requestFocus()
         }
-    }
-
-    private fun firstFocusable(v: View): View? {
-        if (v.isFocusable && v.visibility == View.VISIBLE) return v
-        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) firstFocusable(v.getChildAt(i))?.let { return it }
-        return null
     }
 
     /** A dialog or popup showing on the TV, which gets the pads instead of the screen under it. */
@@ -175,6 +139,44 @@ open class TvRemoteActivity : Activity() {
         copy.recycle()
         return true
     }
+}
+
+/**
+ * What the handheld shows while ARMFlash is on the TV: the remote screens, and a game's own window
+ * while what it shows is on the TV (TvMode.carry). A library's has a way back that needs no cable:
+ * TV mode off, the library on this screen again. A game's has none: the whole screen is the game's
+ * touchpad, and the library moves when the game ends.
+ */
+internal fun remoteScreen(a: Activity, forGame: Boolean): View {
+    val root = LinearLayout(a).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        setBackgroundColor(Color.BLACK)
+    }
+    root.addView(TextView(a).apply {
+        text = "ARMFlash is on your TV"
+        setTextColor(Color.WHITE)
+        textSize = 22f
+        gravity = Gravity.CENTER
+    })
+    root.addView(TextView(a).apply {
+        text = if (forGame) "Your controllers play there. Touch this screen to point and tap on the TV picture."
+        else "Your controllers play there. Unplug the TV to bring ARMFlash back."
+        setTextColor(Color.argb(170, 255, 255, 255))
+        textSize = 15f
+        gravity = Gravity.CENTER
+        setPadding(48, 24, 48, 0)
+    })
+    if (!forGame) {
+        root.addView(android.widget.Button(a).apply {
+            text = "Play on this screen"
+            setOnClickListener {
+                TvMode.playOnHandheld(a)
+                a.finish()
+            }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 48 })
+    }
+    return root
 }
 
 /** The remote screen of a game on the TV, in the game's own process (see TvRemoteActivity). */

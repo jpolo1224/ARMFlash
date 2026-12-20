@@ -474,9 +474,15 @@ class WinActivity : ComponentActivity(), SurfaceHolder.Callback {
         (::pad.isInitialized && pad.motion(ev)) || super.dispatchGenericMotionEvent(ev)
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        screen?.onTouch(ev)
-        directTouch(ev)
-        return super.dispatchTouchEvent(ev)
+        // While the game is on the TV (TvMode.carry), this screen is its touchpad.
+        val tv = com.armsx.flashpoint.tv.TvMode.carriedStage(this)
+            ?: run { screen?.onTouch(ev); directTouch(ev); return super.dispatchTouchEvent(ev) }
+        val e = com.armsx.flashpoint.tv.TvMode.toTv(this, tv, ev)
+        screen?.onTouch(e)
+        directTouch(e)
+        tv.dispatchTouchEvent(e)
+        e.recycle()
+        return true
     }
 
     /** The finger that is the mouse in direct touch (its pointer id; -1: none). */

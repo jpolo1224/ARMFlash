@@ -7,9 +7,20 @@ import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.graphics.Color
+import android.graphics.Matrix
 import android.view.Display
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
+import androidx.activity.setViewTreeOnBackPressedDispatcherOwner
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import androidx.lifecycle.findViewTreeViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.findViewTreeSavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import java.lang.ref.WeakReference
 
 /**
@@ -22,8 +33,9 @@ import java.lang.ref.WeakReference
  *
  * The library moves (Android can't move a task to another display, so it opens anew in a task of
  * its own on the TV and the handheld's closes). Games open in the library's task, so they start on
- * the TV with it. A game already running when the TV is plugged in stays where it is (moving it
- * would start it over); the library moves once it ends.
+ * the TV with it. A game already running when the TV is plugged in can't move that way (it would
+ * start over), so what it shows is carried to the TV instead (see [carry]); the library moves once
+ * it ends.
  *
  * On the Odin the TV's window never gets the input focus, so the handheld shows [TvRemoteActivity],
  * which passes every key, stick and touch on to whatever is on the TV. Games run in the `:game`
@@ -36,6 +48,7 @@ object TvMode {
     const val EXTRA_TV_MOVE = "com.armsx.flashpoint.TV_MOVE"
 
     private val handler = Handler(Looper.getMainLooper())
+    private const val HEAT_TEXT = "Android turned the TV off because the device is too hot. Play goes on here."
 
     // ---- Setting ----
 
@@ -60,7 +73,11 @@ object TvMode {
     @Volatile var remote: WeakReference<Activity>? = null
 
     fun displayId(a: Activity): Int =
-        runCatching { a.window?.decorView?.display?.displayId }.getOrNull() ?: Display.DEFAULT_DISPLAY
+        runCatching {
+            // The activity's own display is known before its window is (a game opening on the TV).
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) a.display?.displayId
+            else a.window?.decorView?.display?.displayId
+        }.getOrNull() ?: Display.DEFAULT_DISPLAY
 
     fun onTv(a: Activity) = displayId(a) != Display.DEFAULT_DISPLAY
 
@@ -130,7 +147,7 @@ object TvMode {
             wasOnTv = true
             target = WeakReference(a)
             targetResumed = resumedNow?.get() === a
-            bestTvMode(a, tv)
+            bestTvMode(a.window, tv)
             showRemote(a, TvRemoteActivity::class.java)
             return
         }
@@ -139,7 +156,7 @@ object TvMode {
             wasOnTv = false
             // Android turns the TV off by itself at critical heat (ExternalDisplayPolicy): say so,
             // so a TV picture that stopped isn't a mystery.
-            if (hot(a)) android.widget.Toast.makeText(a, "Android turned the TV off because the device is too hot. Play goes on here.", android.widget.Toast.LENGTH_LONG).show()
+            if (hot(a)) android.widget.Toast.makeText(a, HEAT_TEXT, android.widget.Toast.LENGTH_LONG).show()
         }
         remote?.get()?.let { runCatching { it.finish() } }
     }
@@ -172,15 +189,17 @@ object TvMode {
 
     // ---- Games (:game process) ----
 
-    /** A game screen came up: on the TV, the handheld becomes its remote. */
+    /** A game screen came up: on the TV, the handheld becomes its remote; else a TV takes it. */
     fun gameResumed(a: Activity) {
         resumedNow = WeakReference(a)
+        watchForGame(a)
         // On the first resume the window is not on a display yet: look once it is.
         a.window.decorView.post {
-            if (resumedNow?.get() !== a || a.isFinishing || a.isDestroyed || !onTv(a)) return@post
+            if (resumedNow?.get() !== a || a.isFinishing || a.isDestroyed) return@post
+            if (!onTv(a)) { carryIfTv(a); return@post }
             target = WeakReference(a)
             targetResumed = true
-            tvDisplay(a)?.let { bestTvMode(a, it) }
+            tvDisplay(a)?.let { bestTvMode(a.window, it) }
             showRemote(a, GameTvRemoteActivity::class.java)
         }
     }
@@ -191,10 +210,172 @@ object TvMode {
     }
 
     fun gameDestroyed(a: Activity) {
+        gameWatch?.takeIf { it.first.get() === a }?.let { (_, l) ->
+            runCatching { a.getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(l) }
+            gameWatch = null
+        }
+        // The game is closing: its TV window goes with it (before the game tears its surface down).
+        carried?.takeIf { it.act === a }?.let { c ->
+            carried = null
+            runCatching { c.presentation.dismiss() }
+        }
         if (target?.get() !== a) return
         target = null
         targetResumed = false
         remote?.get()?.let { runCatching { it.finish() } }
+    }
+
+    // ---- A game running when the TV comes ----
+
+    /**
+     * A game the TV found already running. Android won't move its window to another display, and
+     * opening it anew there would start the game over, so what it shows goes there instead: the
+     * game's whole screen (its picture and its menus and touch keys above it) moves, as it is, into
+     * a window of the game's own on the TV (a Presentation). The game only sees its surface
+     * replaced, as when the app is left and come back to, and carries on. Its window stays on the
+     * handheld as the remote: touches on it land on the same spot of the TV picture, and keys reach
+     * the game as they always do, whichever of the two windows Android gives the input focus.
+     */
+    private class Carried(
+        val act: Activity,
+        val presentation: android.app.Presentation,
+        val stage: android.widget.FrameLayout,
+        val views: List<Pair<View, android.view.ViewGroup.LayoutParams>>,
+    ) {
+        val since = android.os.SystemClock.uptimeMillis()
+    }
+
+    private var carried: Carried? = null
+    private var gameWatch: Pair<WeakReference<Activity>, DisplayManager.DisplayListener>? = null
+    private var recarries = 0
+
+    /** The game's screen on the TV while this game is carried there, else null. */
+    fun carriedStage(a: Activity): android.view.ViewGroup? = carried?.takeIf { it.act === a }?.stage
+
+    /** [ev] as a touch on the TV picture: the handheld screen scaled onto [stage]. Recycle it after. */
+    fun toTv(a: Activity, stage: View, ev: MotionEvent): MotionEvent {
+        val src = a.window.decorView
+        val copy = MotionEvent.obtain(ev)
+        if (src.width > 0 && src.height > 0 && stage.width > 0 && stage.height > 0) {
+            copy.transform(Matrix().apply { setScale(stage.width / src.width.toFloat(), stage.height / src.height.toFloat()) })
+        }
+        return copy
+    }
+
+    private fun watchForGame(a: Activity) {
+        if (gameWatch?.first?.get() === a) return
+        val l = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(id: Int) { handler.post { carryIfTv(a) } }
+            override fun onDisplayRemoved(id: Int) {}
+            override fun onDisplayChanged(id: Int) { handler.post { carryIfTv(a) } }
+        }
+        a.getSystemService(DisplayManager::class.java)?.registerDisplayListener(l, handler)
+        gameWatch = WeakReference(a) to l
+    }
+
+    private fun carryIfTv(a: Activity) {
+        if (carried != null || a.isFinishing || a.isDestroyed || onTv(a) || !enabled(a)) return
+        val tv = tvDisplay(a) ?: return
+        carry(a, tv)
+    }
+
+    private fun carry(a: Activity, tv: Display) {
+        val content = a.findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
+        if (content.childCount == 0) return
+        val decor = a.window.decorView
+        val views = (0 until content.childCount).map { content.getChildAt(it).let { v -> v to v.layoutParams } }
+        val stage = android.widget.FrameLayout(a).apply { setBackgroundColor(Color.BLACK) }
+        // Compose finds its lifecycle and saved state up the view tree, and the TV window's tree
+        // starts here: it gets the game's own.
+        decor.findViewTreeLifecycleOwner()?.let { stage.setViewTreeLifecycleOwner(it) }
+        decor.findViewTreeSavedStateRegistryOwner()?.let { stage.setViewTreeSavedStateRegistryOwner(it) }
+        decor.findViewTreeViewModelStoreOwner()?.let { stage.setViewTreeViewModelStoreOwner(it) }
+        decor.findViewTreeOnBackPressedDispatcherOwner()?.let { stage.setViewTreeOnBackPressedDispatcherOwner(it) }
+        val p = object : android.app.Presentation(a, tv) {
+            // Android gives the input focus to whichever screen was used last, and the TV window
+            // can have it (it does after the TV is plugged in): keys and sticks it gets go to the
+            // game as if its own window had them, so controllers act the same either way.
+            override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean = a.dispatchKeyEvent(event)
+            override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean =
+                if (ev.source and android.view.InputDevice.SOURCE_CLASS_JOYSTICK != 0) a.dispatchGenericMotionEvent(ev)
+                else super.dispatchGenericMotionEvent(ev)
+            // However the TV window ends (unplugged, Android turning the TV off, or the TV changing
+            // resolution, which Android answers by closing it): the game comes back to the handheld.
+            override fun onStop() {
+                super.onStop()
+                if (carried?.presentation === this) bringBack(a)
+            }
+        }
+        content.removeAllViews()
+        views.forEach { (v, lp) -> stage.addView(v, lp) }
+        content.addView(remoteScreen(a, forGame = true))
+        p.setContentView(stage)
+        p.window?.let { w ->
+            w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            bestTvMode(w, tv)
+        }
+        carried = Carried(a, p, stage, views)
+        val shown = runCatching { p.show() }
+        if (shown.isFailure) {
+            Log.w(TAG, "TV mode: the game could not go to the TV: ${shown.exceptionOrNull()?.message}")
+            bringBack(a)
+            return
+        }
+        matchPanelTo(a, tv.refreshRate)
+        // Keys sent to the game's screen go to its focused view, as before (a WebView's page).
+        stage.post { firstFocusable(stage)?.let { it.isFocusableInTouchMode = true; it.requestFocus() } }
+        Log.i(TAG, "TV mode: the running game is on display ${tv.displayId}")
+    }
+
+    private fun bringBack(a: Activity) {
+        val c = carried?.takeIf { it.act === a } ?: return
+        carried = null
+        if (!a.isFinishing && !a.isDestroyed) {
+            val content = a.findViewById<android.view.ViewGroup>(android.R.id.content)
+            c.stage.removeAllViews()
+            content?.removeAllViews()
+            c.views.forEach { (v, lp) -> content?.addView(v, lp) }
+            content?.post { firstFocusable(content)?.requestFocus() }
+            matchPanelTo(a, null)
+        }
+        runCatching { c.presentation.dismiss() }
+        Log.i(TAG, "TV mode: the running game is back on the handheld")
+        if (a.isFinishing || a.isDestroyed) return
+        // A stay that lasted is not part of a run of closes.
+        if (android.os.SystemClock.uptimeMillis() - c.since > 10_000) recarries = 0
+        // Still a TV (it changed resolution, so Android closed the window): back out to it. A TV
+        // that keeps closing the window gets a few tries, not a loop.
+        if (tvDisplay(a) != null && enabled(a) && recarries < 3) {
+            recarries++
+            handler.postDelayed({ carryIfTv(a) }, 500)
+        } else {
+            recarries = 0
+            if (hot(a)) android.widget.Toast.makeText(a, HEAT_TEXT, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** The handheld panel at the TV's rate while the game is on the TV (null: its own choice again). */
+    private fun matchPanelTo(a: Activity, tvHz: Float?) {
+        runCatching {
+            val lp = a.window.attributes
+            lp.preferredDisplayModeId = if (tvHz == null) 0 else panelModeFor(a, tvHz) ?: return
+            a.window.attributes = lp
+        }
+    }
+
+    /** The handheld's mode at its current size with the refresh nearest [tvHz]. */
+    fun panelModeFor(a: Activity, tvHz: Float): Int? {
+        val d = a.window?.decorView?.display ?: return null
+        val cur = d.mode
+        return d.supportedModes
+            .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+            .minByOrNull { kotlin.math.abs(it.refreshRate - tvHz) }?.modeId
+    }
+
+    internal fun firstFocusable(v: View): View? {
+        if (v.isFocusable && v.visibility == View.VISIBLE) return v
+        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) firstFocusable(v.getChildAt(i))?.let { return it }
+        return null
     }
 
     // ---- Shared ----
@@ -213,15 +394,15 @@ object TvMode {
     }
 
     /** The TV's best 1080p mode, highest refresh first (a TV that starts in 4K often only does 30 Hz there). */
-    private fun bestTvMode(a: Activity, tv: Display) {
+    private fun bestTvMode(w: android.view.Window, tv: Display) {
         runCatching {
             val best = tv.supportedModes
                 .filter { it.physicalHeight == 1080 || it.physicalWidth == 1080 }
                 .maxByOrNull { it.refreshRate } ?: return
-            val lp = a.window.attributes
+            val lp = w.attributes
             if (lp.preferredDisplayModeId != best.modeId) {
                 lp.preferredDisplayModeId = best.modeId
-                a.window.attributes = lp
+                w.attributes = lp
             }
         }
     }

@@ -182,8 +182,14 @@ class RuffleActivity : com.google.androidgamesdk.GameActivity() {
     private var screen: GameScreen? = null
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        screen?.onTouch(ev)
-        return super.dispatchTouchEvent(ev)
+        // While the game is on the TV (TvMode.carry), this screen is its touchpad.
+        val tv = com.armsx.flashpoint.tv.TvMode.carriedStage(this)
+            ?: run { screen?.onTouch(ev); return super.dispatchTouchEvent(ev) }
+        val e = com.armsx.flashpoint.tv.TvMode.toTv(this, tv, ev)
+        screen?.onTouch(e)
+        tv.dispatchTouchEvent(e)
+        e.recycle()
+        return true
     }
 
     override fun onResume() {

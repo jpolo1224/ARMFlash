@@ -246,8 +246,12 @@ class GameActivity : ComponentActivity() {
     // Controllers: the shared mapping (PadMapper), Back opens the menu.
     private lateinit var pad: PadMapper
 
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
-        (::pad.isInitialized && pad.key(event)) || super.dispatchKeyEvent(event)
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (::pad.isInitialized && pad.key(event)) return true
+        // On the TV (TvMode.carry), a keyboard's keys go to the page there.
+        com.armsx.flashpoint.tv.TvMode.carriedStage(this)?.let { if (it.dispatchKeyEvent(event)) return true }
+        return super.dispatchKeyEvent(event)
+    }
 
     override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean =
         (::pad.isInitialized && pad.motion(ev)) || super.dispatchGenericMotionEvent(ev)
@@ -255,8 +259,14 @@ class GameActivity : ComponentActivity() {
     private var screen: GameScreen? = null
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
-        screen?.onTouch(ev)
-        return super.dispatchTouchEvent(ev)
+        // While the game is on the TV (TvMode.carry), this screen is its touchpad.
+        val tv = com.armsx.flashpoint.tv.TvMode.carriedStage(this)
+            ?: run { screen?.onTouch(ev); return super.dispatchTouchEvent(ev) }
+        val e = com.armsx.flashpoint.tv.TvMode.toTv(this, tv, ev)
+        screen?.onTouch(e)
+        tv.dispatchTouchEvent(e)
+        e.recycle()
+        return true
     }
 
     private fun quit() {
