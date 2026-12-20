@@ -1283,7 +1283,9 @@ pub struct ActiveFrame {
 }
 
 impl ActiveFrame {
-    const MAX_DRAWS_PER_FLUSH: u32 = 100;
+    /// ARMFlash: 16, not upstream's 100, so one batch (waited for in `maybe_flush`) holds few
+    /// command buffers.
+    const MAX_DRAWS_PER_FLUSH: u32 = 16;
 
     pub fn new(descriptors: &Descriptors) -> Self {
         Self {
@@ -1341,7 +1343,14 @@ impl ActiveFrame {
         self.draws_since_flush += 1;
 
         if self.draws_since_flush > Self::MAX_DRAWS_PER_FLUSH {
-            self.submit_direct(descriptors);
+            let index = self.submit_direct(descriptors);
+            // ARMFlash: and wait for that work, so wgpu takes its command buffers back before the
+            // next batch. Without the wait every batch of the frame stays alive at once: Sewing
+            // for Christmas builds 1,376 filtered bitmap caches in one frame (a render pass or
+            // more each, plus the filters'), and on Turnip the driver memory behind thousands of
+            // command buffers in flight ran out and the device was lost. Frames with few caches
+            // never get here.
+            let _ = descriptors.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
         }
     }
 }
