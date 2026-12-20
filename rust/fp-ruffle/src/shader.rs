@@ -4,9 +4,10 @@
 //! [`ShaderTarget`] is Ruffle's swap-chain target with two differences: when a shader preset is
 //! loaded, Ruffle draws each frame into an offscreen texture and the preset's filter chain
 //! draws that onto the window (at a share of the window's size first, below 100% Shader
-//! Resolution); and while frame generation runs, wgpu's surface is let go, Ruffle
-//! (or the chain) draws into frame generation's input texture, and frame generation's library
-//! presents it and the frames it makes between it and the last one. Without either, Ruffle draws
+//! Resolution); and while frame generation runs, wgpu's surface is let go, Ruffle draws into frame
+//! generation's input texture, and frame generation's library presents it and the frames it makes
+//! between it and the last one. With both, frame generation takes Ruffle's frame before the chain,
+//! and the chain shades each generated frame and the real one (submit_generated). Without either, Ruffle draws
 //! straight into the window, exactly as `SwapChainTarget` does. The surface sits behind a lock so
 //! a new window (after the app was in the background) can be attached through the backend's
 //! shared `target()`.
@@ -263,6 +264,11 @@ struct FrameGen {
     broken: bool,
     /// Where Ruffle (or the chain) draws while it runs: the window's size, Ruffle's format.
     input: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// With a RetroArch chain, per generated frame: where frame generation puts it, unshaded, and
+    /// where the chain draws it. The window's size, Ruffle's format.
+    gen: Vec<[(wgpu::Texture, wgpu::TextureView); 2]>,
+    /// The texel the one-pixel copies into `gen` come from (see submit_generated).
+    prep: Option<wgpu::Buffer>,
 }
 
 impl std::fmt::Debug for ShaderTarget {
@@ -342,6 +348,7 @@ impl ShaderTarget {
             }
             fg.window = None;
             fg.input = None;
+            fg.gen.clear();
         }
         *self.surface.lock().unwrap() = None;
         *self.offscreen.lock().unwrap() = None;
@@ -435,6 +442,7 @@ impl ShaderTarget {
             framegen::release_window();
             fg.active = false;
             fg.input = None;
+            fg.gen.clear();
             log::info!("frame generation: off");
             if let Some(window) = fg.window.clone() {
                 drop(fg);
@@ -552,6 +560,168 @@ impl ShaderTarget {
         }
         fg.input.as_ref().unwrap().1.clone()
     }
+
+    /// [count] pairs of generated-frame textures (unshaded, shaded) at the window's size, made
+    /// again when the size, format or count changes.
+    fn frame_gen_pairs(&self, device: &wgpu::Device, count: usize) -> (Vec<[(wgpu::Texture, wgpu::TextureView); 2]>, wgpu::Buffer) {
+        let (width, height, format) = {
+            let c = self.config.lock().unwrap();
+            (c.width.max(1), c.height.max(1), remove_srgb(c.format))
+        };
+        let mut fg = self.fg.lock().unwrap();
+        let fits = fg.gen.len() == count
+            && fg.gen.iter().all(|p| p[0].0.width() == width && p[0].0.height() == height && p[0].0.format() == format);
+        if !fits {
+            if !fg.gen.is_empty() {
+                // Frame generation's own submissions may still use them, and wgpu does not know.
+                framegen::idle();
+            }
+            let texture = |label| {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    // As Ruffle's frame is used: drawn into, read by the chain (which may copy it
+                    // into its history), and copied in or out by frame generation.
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                (texture, view)
+            };
+            fg.gen = (0..count)
+                .map(|_| [texture("ARMFlash generated frame"), texture("ARMFlash generated frame, shaded")])
+                .collect();
+        }
+        if fg.prep.is_none() {
+            // wgpu fills a new buffer with zeros.
+            fg.prep = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ARMFlash generated frame texel"),
+                size: 256,
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+        }
+        (fg.gen.clone(), fg.prep.clone().unwrap())
+    }
+
+    /// The RetroArch chain on one frame: [input] shaded into [output], at the window's size, through
+    /// Shader Resolution's smaller size below 100%. In a submission of its own: the chain writes its
+    /// uniforms with queue.write_buffer, which lands at the next submit, so two frames in one
+    /// command buffer would both see the second one's.
+    fn shade(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        chain: &mut FilterChainWgpu,
+        input: &wgpu::Texture,
+        input_view: &wgpu::TextureView,
+        output_view: &wgpu::TextureView,
+    ) -> wgpu::SubmissionIndex {
+        let config = self.config.lock().unwrap().clone();
+        let format = remove_srgb(config.format);
+        let size = Size::new(config.width, config.height);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ARMFlash shader chain") });
+        let n = self.frames.fetch_add(1, Ordering::Relaxed);
+        let percent = self.scale.load(Ordering::Relaxed);
+        let shrink = |v: u32| (v * percent / 100).max(1);
+        let small = Size::new(shrink(size.width), shrink(size.height));
+        let mut scaled = self.scaled.lock().unwrap();
+        let result = if percent < 100 && (small.width < size.width || small.height < size.height) {
+            let s = Scaled::fit(&mut scaled, device, format, (shrink(input.width()), shrink(input.height())), (small.width, small.height));
+            s.blit.draw(device, &mut encoder, input_view, &s.input.1);
+            let output = WgpuOutputView::new_from_raw(&s.output.1, small, format);
+            let viewport = librashader_common::Viewport { x: 0.0, y: 0.0, mvp: None, output, size: small };
+            let result = chain.frame(&s.input.0, &viewport, &mut encoder, n, None);
+            s.blit.draw(device, &mut encoder, &s.output.1, output_view);
+            result
+        } else {
+            *scaled = None;
+            let output = WgpuOutputView::new_from_raw(output_view, size, format);
+            let viewport = librashader_common::Viewport { x: 0.0, y: 0.0, mvp: None, output, size };
+            chain.frame(input, &viewport, &mut encoder, n, None)
+        };
+        if let Err(e) = result {
+            log::warn!("shader frame: {e}");
+        }
+        queue.submit([encoder.finish()])
+    }
+
+    /// Frame generation with a RetroArch chain (ARMSX2's #1191): frame generation takes Ruffle's
+    /// frame BEFORE the chain shades it, and every frame, generated or real, then goes through the
+    /// chain on its own. Interpolating the shaded picture instead tore its scanlines and masks in
+    /// fast motion. Each generated frame enters the chain exactly as the real one does (same size,
+    /// same Shader Resolution shrink and filter), or presets would see a size change every frame.
+    fn submit_generated(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut index: wgpu::SubmissionIndex,
+        output_view: &wgpu::TextureView,
+    ) -> wgpu::SubmissionIndex {
+        let source = self.offscreen.lock().unwrap().as_ref().map(|(t, v)| (t.clone(), v.clone()));
+        let output = self.fg.lock().unwrap().input.as_ref().map(|(t, _)| t.clone());
+        let (Some((source, source_view)), Some(output)) = (source, output) else { return index };
+        let count = (self.frame_gen_multiplier().clamp(2, 4) - 1) as usize;
+        let (pairs, prep) = self.frame_gen_pairs(device, count);
+
+        // Each unshaded texture in a state frame generation knows: a one-texel copy leaves it in
+        // TRANSFER_DST as far as wgpu is concerned (and the first time makes wgpu clear it, so wgpu
+        // never clears it later over a generated frame). Frame generation then writes the whole
+        // of it, and wgpu takes it from TRANSFER_DST for the chain.
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ARMFlash generated frames") });
+        for pair in &pairs {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &prep,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: None, rows_per_image: None },
+                },
+                pair[0].0.as_image_copy(),
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+        }
+        index = queue.submit([encoder.finish()]);
+        let targets: Vec<u64> = pairs.iter().filter_map(|p| framegen::raw_image(&p[0].0)).collect();
+        if targets.len() != pairs.len() {
+            return index;
+        }
+        let generated = framegen::generate(&source, framegen::content_rate(), framegen::display_rate(), &targets);
+        if generated == -2 {
+            return index; // this frame cannot be shown; the next one tries again
+        }
+        if generated < 0 {
+            log::warn!("frame generation: its window or device is gone; presenting without it");
+            self.fg.lock().unwrap().broken = true;
+            return index;
+        }
+        let generated = (generated as usize).min(pairs.len());
+
+        // The generated frames first, as they are shown (the chain's frame count and history follow
+        // the order on screen), then the real one, into frame generation's input.
+        let mut shaded = Vec::with_capacity(generated + 1);
+        if let Some(chain) = self.chain.lock().unwrap().as_mut() {
+            for pair in &pairs[..generated] {
+                self.shade(device, queue, chain, &pair[0].0, &pair[0].1, &pair[1].1);
+                shaded.extend(framegen::raw_image(&pair[1].0));
+            }
+            index = self.shade(device, queue, chain, &source, &source_view, output_view);
+        }
+        shaded.extend(framegen::raw_image(&output));
+        if shaded.len() != generated + 1 {
+            return index;
+        }
+        if framegen::present_frames(&shaded, output.width(), output.height()) < 0 {
+            log::warn!("frame generation: its window or device is gone; presenting without it");
+            self.fg.lock().unwrap().broken = true;
+        }
+        index
+    }
 }
 
 impl RenderTarget for ShaderTarget {
@@ -619,36 +789,14 @@ impl RenderTarget for ShaderTarget {
         frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
         let mut index = queue.submit(command_buffers);
+        // Frame generation with a chain: generated before the chain, every frame shaded after it.
+        if frame.chained && frame.surface.is_none() {
+            return self.submit_generated(device, queue, index, &frame.surface_view);
+        }
         if frame.chained {
             let input = self.offscreen.lock().unwrap().as_ref().map(|(t, v)| (t.clone(), v.clone()));
             if let (Some((input, input_view)), Some(chain)) = (input, self.chain.lock().unwrap().as_mut()) {
-                let config = self.config.lock().unwrap().clone();
-                let format = remove_srgb(config.format);
-                let size = Size::new(config.width, config.height);
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ARMFlash shader chain") });
-                let n = self.frames.fetch_add(1, Ordering::Relaxed);
-                let percent = self.scale.load(Ordering::Relaxed);
-                let shrink = |v: u32| (v * percent / 100).max(1);
-                let small = Size::new(shrink(size.width), shrink(size.height));
-                let mut scaled = self.scaled.lock().unwrap();
-                let result = if percent < 100 && (small.width < size.width || small.height < size.height) {
-                    let s = Scaled::fit(&mut scaled, device, format, (shrink(input.width()), shrink(input.height())), (small.width, small.height));
-                    s.blit.draw(device, &mut encoder, &input_view, &s.input.1);
-                    let output = WgpuOutputView::new_from_raw(&s.output.1, small, format);
-                    let viewport = librashader_common::Viewport { x: 0.0, y: 0.0, mvp: None, output, size: small };
-                    let result = chain.frame(&s.input.0, &viewport, &mut encoder, n, None);
-                    s.blit.draw(device, &mut encoder, &s.output.1, &frame.surface_view);
-                    result
-                } else {
-                    *scaled = None;
-                    let output = WgpuOutputView::new_from_raw(&frame.surface_view, size, format);
-                    let viewport = librashader_common::Viewport { x: 0.0, y: 0.0, mvp: None, output, size };
-                    chain.frame(&input, &viewport, &mut encoder, n, None)
-                };
-                if let Err(e) = result {
-                    log::warn!("shader frame: {e}");
-                }
-                index = queue.submit([encoder.finish()]);
+                index = self.shade(device, queue, chain, &input, &input_view, &frame.surface_view);
             }
         }
         match frame.surface {

@@ -37,7 +37,8 @@ extern "C" {
 #endif
 
 /// 2: the model and Performance Mode in ArmflashLsfgSettings, and armflash_lsfg_inspect_dll.
-#define ARMFLASH_LSFG_ABI_VERSION 2u
+/// 3: armflash_lsfg_generate + armflash_lsfg_present_frames, frame generation before a RetroArch chain.
+#define ARMFLASH_LSFG_ABI_VERSION 3u
 
 /// What the player's device was created with (wgpu-hal's ARMFLASH_FRAME_GENERATION_ENABLED).
 #define ARMFLASH_LSFG_FEATURE_MEMORY_MODEL 1u
@@ -107,6 +108,22 @@ void armflash_lsfg_release_window(void);
 /// negative number when the device or the surface is gone.
 int32_t armflash_lsfg_present(uint64_t image, uint32_t width, uint32_t height, uint32_t format,
 	float content_rate, float display_rate);
+
+/// With a RetroArch chain, frame generation runs BEFORE the chain (ARMSX2's #1191), in two steps:
+///
+/// armflash_lsfg_generate() takes the player's unshaded frame [image] (as armflash_lsfg_present
+/// takes its finished one, in COLOR_ATTACHMENT_OPTIMAL and left there) and copies up to
+/// [target_count] generated frames into the player's [targets]: VkImages of [width]x[height] in
+/// TRANSFER_DST_OPTIMAL, left there, for the chain to shade like the real frame. Returns how many
+/// it wrote (0 is fine: the real frame still goes out), -2 when this frame cannot be presented
+/// (skip armflash_lsfg_present_frames), or a negative number when the device or window is gone.
+int32_t armflash_lsfg_generate(uint64_t image, uint32_t width, uint32_t height, uint32_t format,
+	float content_rate, float display_rate, const uint64_t* targets, uint32_t target_count);
+
+/// The second step: [count] shaded frames of [width]x[height], the generated ones in order and the
+/// real one last, each in COLOR_ATTACHMENT_OPTIMAL and left there, rendered by work already
+/// submitted on the queue. Presented like armflash_lsfg_present's. Same results as it.
+int32_t armflash_lsfg_present_frames(const uint64_t* images, uint32_t count, uint32_t width, uint32_t height);
 
 /// Wait until no submitted work reads a frame image, before the caller destroys one.
 void armflash_lsfg_idle(void);

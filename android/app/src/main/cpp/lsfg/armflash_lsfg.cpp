@@ -45,6 +45,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -128,6 +129,11 @@ namespace
 		VkFence fence = VK_NULL_HANDLE;
 		bool submitted = false;
 		bool timed = false;
+		/// The two-step path's second half (armflash_lsfg_present_frames): the shaded frames copied
+		/// into swap chain images. Its own buffer and fence, waited for with the first.
+		VkCommandBuffer present_cmd = VK_NULL_HANDLE;
+		VkFence present_fence = VK_NULL_HANDLE;
+		bool present_submitted = false;
 		/// ★ Per-SLOT generation images: the slot's fence proves its last command buffer is done
 		/// before the slot is touched again, and only that buffer references these.
 		std::array<WorkImage, kMaxGenerations> gen;
@@ -257,6 +263,8 @@ namespace
 				DestroyWorkImage(g);
 			if (slot.fence != VK_NULL_HANDLE)
 				vkDestroyFence(s_vk_device, slot.fence, nullptr);
+			if (slot.present_fence != VK_NULL_HANDLE)
+				vkDestroyFence(s_vk_device, slot.present_fence, nullptr);
 			slot = FrameSlot();
 		}
 		if (s_query_pool != VK_NULL_HANDLE)
@@ -292,6 +300,9 @@ namespace
 			// Created UNSIGNALLED, with `submitted` false: the first use must not wait on a fence
 			// that was never submitted, which would block forever.
 			if (vkCreateFence(s_vk_device, &fence_ci, nullptr, &slot.fence) != VK_SUCCESS)
+				return false;
+			if (vkAllocateCommandBuffers(s_vk_device, &cmd_ai, &slot.present_cmd) != VK_SUCCESS ||
+				vkCreateFence(s_vk_device, &fence_ci, nullptr, &slot.present_fence) != VK_SUCCESS)
 				return false;
 			for (u32 i = 0; i < per_frame; i++)
 			{
@@ -599,14 +610,10 @@ namespace
 			s_frame_gen.emplace(*s_allocator, &*s_gs_device);
 	}
 
-	/// What armflash_lsfg_present() does, in ARMSX2's PresentWithGeneration order.
-	s32 Present(VkImage image, VkExtent2D extent, VkFormat format, float content_rate, float display_rate)
+	/// The swap chain, the work images and frame generation, for a rendered frame of [extent].
+	/// 1 when ready, -1 when the window or the device is gone.
+	s32 PrepareFrame(VkExtent2D extent, u32 multiplier)
 	{
-		(void)format;
-		if (s_surface == VK_NULL_HANDLE || image == VK_NULL_HANDLE || extent.width == 0 || extent.height == 0)
-			return 0;
-
-		const u32 multiplier = std::clamp<u32>(GSConfig.LsfgMultiplier, 2, 4);
 		// Rebuild the swap chain BEFORE anything is acquired from it: when it went out of date or
 		// suboptimal (a resize, a rotation), and when the multiplier wants another image count.
 		if (s_swapchain == VK_NULL_HANDLE || s_swap_stale || s_swap_built_for != multiplier)
@@ -634,20 +641,28 @@ namespace
 			}
 		}
 		EnsureFrameGen();
+		return 1;
+	}
 
-		// ★ Take this frame's slot and WAIT for the GPU to be done with it before touching anything
-		// in it: resetting a command buffer still executing, or resubmitting a pending one, is
-		// undefined, and was reliably fatal in ARMSX2 on the first frame that generated.
-		const u32 slot_index = static_cast<u32>(s_frame_index % kSlots);
+	/// This frame's slot, once the GPU is done with everything its last frame submitted, or null
+	/// when it still is not after half a second (the frame is skipped). Reads the slot's GPU time.
+	///
+	/// ★ WAIT before touching anything in the slot: resetting a command buffer still executing, or
+	/// resubmitting a pending one, is undefined, and was reliably fatal in ARMSX2 on the first frame
+	/// that generated.
+	FrameSlot* BeginSlot(u32& slot_index)
+	{
+		slot_index = static_cast<u32>(s_frame_index % kSlots);
 		FrameSlot& slot = s_slots[slot_index];
-		if (slot.submitted)
-		{
-			static constexpr u64 kSlotTimeoutNs = 500ull * 1000 * 1000;
-			if (vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, kSlotTimeoutNs) != VK_SUCCESS)
-				return 0;
-		}
+		static constexpr u64 kSlotTimeoutNs = 500ull * 1000 * 1000;
+		if (slot.submitted && vkWaitForFences(s_vk_device, 1, &slot.fence, VK_TRUE, kSlotTimeoutNs) != VK_SUCCESS)
+			return nullptr;
+		if (slot.present_submitted && vkWaitForFences(s_vk_device, 1, &slot.present_fence, VK_TRUE, kSlotTimeoutNs) != VK_SUCCESS)
+			return nullptr;
 		vkResetFences(s_vk_device, 1, &slot.fence);
+		vkResetFences(s_vk_device, 1, &slot.present_fence);
 		slot.submitted = false;
+		slot.present_submitted = false;
 		if (slot.timed)
 		{
 			u64 ticks[2] = {};
@@ -659,58 +674,53 @@ namespace
 			}
 			slot.timed = false;
 		}
+		return &slot;
+	}
 
-		// The real frame's image first: it is the one that must go out. Generated frames are a
-		// bonus and get the images left over.
-		static constexpr u64 kRealAcquireTimeoutNs = 250ull * 1000 * 1000;
-		u32 real_index = 0;
-		const VkResult acq = AcquireImage(kRealAcquireTimeoutNs, &real_index);
-		if (acq == VK_ERROR_OUT_OF_DATE_KHR)
-		{
-			s_swap_stale = true;
-			return 0;
-		}
-		if (acq == VK_ERROR_SURFACE_LOST_KHR || acq == VK_ERROR_DEVICE_LOST)
-			return -1;
-		if (acq != VK_SUCCESS)
-			return 0; // nothing free in time: this frame is skipped, the next one tries again
-
+	/// Starts [cmd], with the timestamp that opens frame generation's GPU time.
+	void BeginCommands(VkCommandBuffer cmd, u32 slot_index, bool timed)
+	{
 		const VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
 			VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-		vkResetCommandBuffer(slot.cmd, 0);
-		vkBeginCommandBuffer(slot.cmd, &begin);
-		if (s_query_pool != VK_NULL_HANDLE)
+		vkResetCommandBuffer(cmd, 0);
+		vkBeginCommandBuffer(cmd, &begin);
+		if (timed && s_query_pool != VK_NULL_HANDLE)
 		{
-			vkCmdResetQueryPool(slot.cmd, s_query_pool, slot_index * 2, 2);
-			vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_query_pool, slot_index * 2);
+			vkCmdResetQueryPool(cmd, s_query_pool, slot_index * 2, 2);
+			vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_query_pool, slot_index * 2);
 		}
+	}
 
-		// 1. The rendered frame into s_capture (ARMSX2's CaptureGameFrame). Ruffle's render pass
-		//    left it in COLOR_ATTACHMENT_OPTIMAL, in a submission earlier on this queue: a barrier's
-		//    first scope covers everything earlier in submission order, so no semaphore is needed.
-		//    It goes back to that layout, which is what wgpu's tracking believes it is in, and the
-		//    barrier back orders Ruffle's next frame after this read.
-		TransitionImage(slot.cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	/// The rendered frame [image] into s_capture (ARMSX2's CaptureGameFrame). The player's render
+	/// pass left it in COLOR_ATTACHMENT_OPTIMAL, in a submission earlier on this queue: a barrier's
+	/// first scope covers everything earlier in submission order, so no semaphore is needed. It goes
+	/// back to that layout, which is what wgpu's tracking believes it is in, and the barrier back
+	/// orders the player's next use after this read.
+	void CaptureFrame(VkCommandBuffer cmd, VkImage image, VkExtent2D extent)
+	{
+		TransitionImage(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-		TransitionImage(slot.cmd, *s_capture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+		TransitionImage(cmd, *s_capture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
 			VK_ACCESS_TRANSFER_WRITE_BIT);
-		{
-			VkImageBlit blit = {};
-			blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-			blit.srcOffsets[1] = {static_cast<s32>(extent.width), static_cast<s32>(extent.height), 1};
-			blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-			blit.dstOffsets[1] = {static_cast<s32>(s_capture_extent.width), static_cast<s32>(s_capture_extent.height), 1};
-			vkCmdBlitImage(slot.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, *s_capture.image,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-		}
-		TransitionImage(slot.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		VkImageBlit blit = {};
+		blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		blit.srcOffsets[1] = {static_cast<s32>(extent.width), static_cast<s32>(extent.height), 1};
+		blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		blit.dstOffsets[1] = {static_cast<s32>(s_capture_extent.width), static_cast<s32>(s_capture_extent.height), 1};
+		vkCmdBlitImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, *s_capture.image,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+		TransitionImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 			VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 		// GENERAL, which frame generation's copy at the start of its passes expects.
-		TransitionImage(slot.cmd, *s_capture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+		TransitionImage(cmd, *s_capture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
 			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+	}
 
-		// 2. How many frames the screen has room for between two of the game's. A 60 fps game on a
-		//    60 Hz screen has none, and its frames are not even processed.
+	/// Feeds the captured frame to frame generation and asks how many frames to make: no more than
+	/// the screen can show between two of the game's (a 60 fps game on a 60 Hz screen gets none and
+	/// is not even processed), the swap chain can hold, and the multiplier asks for.
+	size_t PlanGenerations(VkCommandBuffer cmd, u32 multiplier, float content_rate, float display_rate)
+	{
 		size_t room = kMaxGenerations;
 		if (content_rate > 0.5f && display_rate > 0.5f)
 		{
@@ -719,12 +729,11 @@ namespace
 		}
 		const size_t budget = s_acquirable > 1 ? s_acquirable - 1 : 0;
 		const size_t capacity = std::min({room, budget, static_cast<size_t>(multiplier - 1)});
+		const FrameSlot& slot = s_slots[s_frame_index % kSlots];
 
-		size_t generations = 0;
-		const bool generating = Generating();
-		if (generating && capacity > 0)
+		if (Generating() && capacity > 0)
 		{
-			s_frame_gen->Process(*s_device, Vulkan::vk::CommandBuffer{slot.cmd}, *s_capture.image, slot.gen[0].view,
+			s_frame_gen->Process(*s_device, Vulkan::vk::CommandBuffer{cmd}, *s_capture.image, slot.gen[0].view,
 				s_capture_extent, kWorkFormat, s_capture_extent);
 			s_fp16_active.store(s_frame_gen->UsingFp16(), std::memory_order_relaxed);
 			// Frame generation turned itself off: its shaders could not be loaded or built. Say why,
@@ -740,42 +749,41 @@ namespace
 			// WantedGenerations drives the PACER: with adaptive pacing the count varies to hold the
 			// shown rate steady rather than multiplying whatever arrived.
 			const size_t wanted = s_frame_gen->WantedGenerations(capacity);
-			generations = std::min(wanted, s_frame_gen->GeneratedFrameCount());
+			return std::min({wanted, s_frame_gen->GeneratedFrameCount(), kMaxGenerations});
 		}
-		else if (s_frame_gen)
+		if (s_frame_gen)
 		{
 			// Keeps the pacer honest: the next frame that has room starts from a fresh history
 			// instead of interpolating across the frames skipped here.
 			(void)s_frame_gen->WantedGenerations(0);
 		}
+		return 0;
+	}
 
-		// 3. Generated frames into images of ours, then into further acquired swap chain images.
-		static constexpr u64 kGeneratedAcquireTimeoutNs = 50ull * 1000 * 1000;
-		u32 gen_index[kMaxGenerations] = {};
-		size_t acquired = 0;
-		for (size_t i = 0; i < generations && i < kMaxGenerations; i++)
+	/// Acquires the real frame's swap chain image: 1 with [index], 0 when none is free in time or
+	/// the chain is out of date (skip the frame), -1 when the surface or device is gone.
+	s32 AcquireRealImage(u32* index)
+	{
+		static constexpr u64 kRealAcquireTimeoutNs = 250ull * 1000 * 1000;
+		const VkResult acq = AcquireImage(kRealAcquireTimeoutNs, index);
+		if (acq == VK_ERROR_OUT_OF_DATE_KHR)
 		{
-			u32 index = 0;
-			if (AcquireImage(kGeneratedAcquireTimeoutNs, &index) != VK_SUCCESS)
-				break; // nothing free in time: the real frame still goes out
-			WorkImage& gen = slot.gen[i];
-			s_frame_gen->GenerateInto(*s_device, Vulkan::vk::CommandBuffer{slot.cmd}, *gen.image, gen.view, i);
-			// The pass leaves our image in GENERAL.
-			TransitionImage(slot.cmd, *gen.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-			CopyToSwapImage(slot.cmd, *gen.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_capture_extent, index);
-			gen_index[acquired++] = index;
+			s_swap_stale = true;
+			return 0;
 		}
+		if (acq == VK_ERROR_SURFACE_LOST_KHR || acq == VK_ERROR_DEVICE_LOST)
+			return -1;
+		return acq == VK_SUCCESS ? 1 : 0;
+	}
 
-		// 4. The real frame.
-		CopyToSwapImage(slot.cmd, *s_capture.image, VK_IMAGE_LAYOUT_GENERAL, s_capture_extent, real_index);
-
-		if (s_query_pool != VK_NULL_HANDLE)
-			vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_query_pool, slot_index * 2 + 1);
-		vkEndCommandBuffer(slot.cmd);
-
-		// 5. ONE submit, signalling one semaphore per present that follows. (A submit per frame
-		//    walks into the binary-semaphore trap ARMSX2 hit: a binary semaphore is waited once.)
+	/// Ends [cmd], submits it signalling the present semaphores of the generated images [gen_index]
+	/// and of [real_index], and presents the generated frames, then the real one: they sit between
+	/// the previous real frame and this one, and presents on one queue are processed in call order.
+	/// ONE submit for all of them: a binary semaphore is waited once (ARMSX2's trap).
+	s32 SubmitAndPresent(VkCommandBuffer cmd, VkFence fence, bool& submitted, const u32* gen_index, size_t acquired,
+		u32 real_index)
+	{
+		vkEndCommandBuffer(cmd);
 		VkSemaphore signals[kMaxGenerations + 1] = {};
 		u32 signal_count = 0;
 		for (size_t i = 0; i < acquired; i++)
@@ -784,21 +792,17 @@ namespace
 		VkSubmitInfo submit = {};
 		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 		submit.commandBufferCount = 1;
-		submit.pCommandBuffers = &slot.cmd;
+		submit.pCommandBuffers = &cmd;
 		submit.signalSemaphoreCount = signal_count;
 		submit.pSignalSemaphores = signals;
-		const VkResult sub = vkQueueSubmit(s_gs_device->GetGraphicsQueue(), 1, &submit, slot.fence);
+		const VkResult sub = vkQueueSubmit(s_gs_device->GetGraphicsQueue(), 1, &submit, fence);
 		if (sub != VK_SUCCESS)
 		{
 			Console.Error("LSFG: vkQueueSubmit() failed: %d", static_cast<int>(sub));
 			return -1;
 		}
-		slot.submitted = true;
-		slot.timed = s_query_pool != VK_NULL_HANDLE;
-		s_frame_index++;
+		submitted = true;
 
-		// 6. Generated frames first: they sit between the previous real frame and this one.
-		//    Presents on one queue are processed in call order.
 		u32 presented_generated = 0;
 		for (size_t i = 0; i < acquired; i++)
 		{
@@ -824,6 +828,169 @@ namespace
 			return -1;
 		NoteFramesDisplayed(1, presented_generated);
 		return 1;
+	}
+
+	/// What armflash_lsfg_present() does, in ARMSX2's PresentWithGeneration order: the player's
+	/// finished frame (no RetroArch chain, or one run before frame generation saw it) captured,
+	/// interpolated and presented with its generated frames, all in one command buffer.
+	s32 Present(VkImage image, VkExtent2D extent, VkFormat format, float content_rate, float display_rate)
+	{
+		(void)format;
+		if (s_surface == VK_NULL_HANDLE || image == VK_NULL_HANDLE || extent.width == 0 || extent.height == 0)
+			return 0;
+		const u32 multiplier = std::clamp<u32>(GSConfig.LsfgMultiplier, 2, 4);
+		if (PrepareFrame(extent, multiplier) < 0)
+			return -1;
+		u32 slot_index = 0;
+		FrameSlot* const slot = BeginSlot(slot_index);
+		if (!slot)
+			return 0;
+
+		// The real frame's image first: it is the one that must go out. Generated frames are a
+		// bonus and get the images left over.
+		u32 real_index = 0;
+		if (const s32 acq = AcquireRealImage(&real_index); acq <= 0)
+			return acq;
+
+		BeginCommands(slot->cmd, slot_index, true);
+		CaptureFrame(slot->cmd, image, extent);
+		const size_t generations = PlanGenerations(slot->cmd, multiplier, content_rate, display_rate);
+
+		// Generated frames into images of ours, then into further acquired swap chain images.
+		static constexpr u64 kGeneratedAcquireTimeoutNs = 50ull * 1000 * 1000;
+		u32 gen_index[kMaxGenerations] = {};
+		size_t acquired = 0;
+		for (size_t i = 0; i < generations; i++)
+		{
+			u32 index = 0;
+			if (AcquireImage(kGeneratedAcquireTimeoutNs, &index) != VK_SUCCESS)
+				break; // nothing free in time: the real frame still goes out
+			WorkImage& gen = slot->gen[i];
+			s_frame_gen->GenerateInto(*s_device, Vulkan::vk::CommandBuffer{slot->cmd}, *gen.image, gen.view, i);
+			// The pass leaves our image in GENERAL.
+			TransitionImage(slot->cmd, *gen.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+			CopyToSwapImage(slot->cmd, *gen.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_capture_extent, index);
+			gen_index[acquired++] = index;
+		}
+		// The real frame.
+		CopyToSwapImage(slot->cmd, *s_capture.image, VK_IMAGE_LAYOUT_GENERAL, s_capture_extent, real_index);
+		if (s_query_pool != VK_NULL_HANDLE)
+			vkCmdWriteTimestamp(slot->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_query_pool, slot_index * 2 + 1);
+
+		const s32 result = SubmitAndPresent(slot->cmd, slot->fence, slot->submitted, gen_index, acquired, real_index);
+		slot->timed = slot->submitted && s_query_pool != VK_NULL_HANDLE;
+		s_frame_index++;
+		return result;
+	}
+
+	/// The slot armflash_lsfg_generate() used this frame, for armflash_lsfg_present_frames(); -1 when
+	/// there is none to present (no generate since the last present, or it skipped the frame).
+	s32 s_pending_slot = -1;
+	VkExtent2D s_pending_extent = {};
+
+	/// armflash_lsfg_generate(): the two-step path's first half, for a game with a RetroArch chain
+	/// (ARMSX2's #1191). Frame generation works on the frame BEFORE the chain shades it, so the
+	/// chain's scanlines and masks are drawn fresh on every frame instead of being interpolated. The
+	/// generated frames are copied into the player's [targets] (in TRANSFER_DST_OPTIMAL, left there)
+	/// for the chain to shade, and armflash_lsfg_present_frames() shows them all.
+	s32 Generate(VkImage image, VkExtent2D extent, float content_rate, float display_rate, const u64* targets,
+		u32 target_count)
+	{
+		s_pending_slot = -1;
+		if (s_surface == VK_NULL_HANDLE || image == VK_NULL_HANDLE || extent.width == 0 || extent.height == 0)
+			return -2;
+		const u32 multiplier = std::clamp<u32>(GSConfig.LsfgMultiplier, 2, 4);
+		if (PrepareFrame(extent, multiplier) < 0)
+			return -1;
+		u32 slot_index = 0;
+		FrameSlot* const slot = BeginSlot(slot_index);
+		if (!slot)
+			return -2;
+
+		BeginCommands(slot->cmd, slot_index, true);
+		CaptureFrame(slot->cmd, image, extent);
+		const size_t generations = std::min<size_t>(PlanGenerations(slot->cmd, multiplier, content_rate, display_rate), target_count);
+		for (size_t i = 0; i < generations; i++)
+		{
+			WorkImage& gen = slot->gen[i];
+			s_frame_gen->GenerateInto(*s_device, Vulkan::vk::CommandBuffer{slot->cmd}, *gen.image, gen.view, i);
+			TransitionImage(slot->cmd, *gen.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+			// The player left the target in TRANSFER_DST_OPTIMAL (its own small copy into it this frame
+			// put it there, as far as wgpu knows); it stays there for wgpu to take it from.
+			const VkImage target = reinterpret_cast<VkImage>(targets[i]);
+			TransitionImage(slot->cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+			VkImageBlit blit = {};
+			blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			blit.srcOffsets[1] = {static_cast<s32>(s_capture_extent.width), static_cast<s32>(s_capture_extent.height), 1};
+			blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			blit.dstOffsets[1] = {static_cast<s32>(extent.width), static_cast<s32>(extent.height), 1};
+			// A blit, not a copy: it also turns our RGBA into the player's BGRA where that is its format.
+			vkCmdBlitImage(slot->cmd, *gen.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+			TransitionImage(slot->cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+		}
+		if (s_query_pool != VK_NULL_HANDLE)
+			vkCmdWriteTimestamp(slot->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_query_pool, slot_index * 2 + 1);
+		vkEndCommandBuffer(slot->cmd);
+		VkSubmitInfo submit = {};
+		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.commandBufferCount = 1;
+		submit.pCommandBuffers = &slot->cmd;
+		const VkResult sub = vkQueueSubmit(s_gs_device->GetGraphicsQueue(), 1, &submit, slot->fence);
+		if (sub != VK_SUCCESS)
+		{
+			Console.Error("LSFG: vkQueueSubmit() failed: %d", static_cast<int>(sub));
+			return -1;
+		}
+		slot->submitted = true;
+		slot->timed = s_query_pool != VK_NULL_HANDLE;
+		s_pending_slot = static_cast<s32>(slot_index);
+		s_pending_extent = extent;
+		return static_cast<s32>(generations);
+	}
+
+	/// armflash_lsfg_present_frames(): the shaded frames, generated ones first and the real one
+	/// last, each in COLOR_ATTACHMENT_OPTIMAL (the chain's last render pass) and left there.
+	s32 PresentFrames(const u64* images, u32 count, VkExtent2D extent)
+	{
+		const s32 pending = std::exchange(s_pending_slot, -1);
+		if (pending < 0 || count == 0 || !images || s_swapchain == VK_NULL_HANDLE)
+			return 0;
+		FrameSlot& slot = s_slots[static_cast<u32>(pending)];
+		u32 real_index = 0;
+		if (const s32 acq = AcquireRealImage(&real_index); acq <= 0)
+		{
+			s_frame_index++;
+			return acq;
+		}
+		BeginCommands(slot.present_cmd, static_cast<u32>(pending), false);
+		// One of the player's shaded frames into acquired swap chain image [index].
+		const auto show = [&](VkImage src, u32 index) {
+			TransitionImage(slot.present_cmd, src, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+			CopyToSwapImage(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, extent, index);
+			TransitionImage(slot.present_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+		};
+		static constexpr u64 kGeneratedAcquireTimeoutNs = 50ull * 1000 * 1000;
+		u32 gen_index[kMaxGenerations] = {};
+		size_t acquired = 0;
+		for (u32 i = 0; i + 1 < count && i < kMaxGenerations; i++)
+		{
+			u32 index = 0;
+			if (AcquireImage(kGeneratedAcquireTimeoutNs, &index) != VK_SUCCESS)
+				break; // nothing free in time: the real frame still goes out
+			show(reinterpret_cast<VkImage>(images[i]), index);
+			gen_index[acquired++] = index;
+		}
+		show(reinterpret_cast<VkImage>(images[count - 1]), real_index);
+		const s32 result = SubmitAndPresent(slot.present_cmd, slot.present_fence, slot.present_submitted, gen_index, acquired, real_index);
+		s_frame_index++;
+		return result;
 	}
 
 	void CopyString(std::string& out, const char* in)
@@ -1029,7 +1196,7 @@ __attribute__((visibility("default"))) void armflash_lsfg_release_window(void)
 			vkDeviceWaitIdle(s_vk_device);
 		// Slots are idle now; the next frame starts a fresh history.
 		for (FrameSlot& slot : s_slots)
-			slot.submitted = false;
+			slot.submitted = slot.present_submitted = false;
 		if (s_vk_device != VK_NULL_HANDLE)
 			DestroySwapchain();
 		if (s_surface != VK_NULL_HANDLE && s_gs_device)
@@ -1062,12 +1229,45 @@ __attribute__((visibility("default"))) int32_t armflash_lsfg_present(uint64_t im
 	}
 }
 
+__attribute__((visibility("default"))) int32_t armflash_lsfg_generate(uint64_t image, uint32_t width, uint32_t height,
+	uint32_t format, float content_rate, float display_rate, const uint64_t* targets, uint32_t target_count)
+{
+	(void)format;
+	try
+	{
+		if (!s_attached.load())
+			return -1;
+		return Generate(reinterpret_cast<VkImage>(image), {width, height}, content_rate, display_rate, targets,
+			targets ? target_count : 0);
+	}
+	catch (...)
+	{
+		s_pending_slot = -1;
+		return -1;
+	}
+}
+
+__attribute__((visibility("default"))) int32_t armflash_lsfg_present_frames(const uint64_t* images, uint32_t count,
+	uint32_t width, uint32_t height)
+{
+	try
+	{
+		if (!s_attached.load())
+			return -1;
+		return PresentFrames(images, count, {width, height});
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
 __attribute__((visibility("default"))) void armflash_lsfg_idle(void)
 {
 	if (s_vk_device != VK_NULL_HANDLE)
 		vkDeviceWaitIdle(s_vk_device);
 	for (FrameSlot& slot : s_slots)
-		slot.submitted = false;
+		slot.submitted = slot.present_submitted = false;
 }
 
 __attribute__((visibility("default"))) uint32_t armflash_lsfg_status(char* out, uint32_t capacity)

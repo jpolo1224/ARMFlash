@@ -14,8 +14,9 @@ use std::sync::OnceLock;
 
 use ash::vk::Handle;
 
-/// 2: the model and Performance Mode in the settings (armflash_lsfg.h).
-const ABI: u32 = 2;
+/// 2: the model and Performance Mode in the settings; 3: generate + present_frames, frame
+/// generation before a RetroArch chain (armflash_lsfg.h).
+const ABI: u32 = 3;
 
 #[repr(C)]
 struct Device {
@@ -51,6 +52,8 @@ struct Api {
     set_window: unsafe extern "C" fn(*mut c_void) -> i32,
     release_window: unsafe extern "C" fn(),
     present: unsafe extern "C" fn(u64, u32, u32, u32, f32, f32) -> i32,
+    generate: unsafe extern "C" fn(u64, u32, u32, u32, f32, f32, *const u64, u32) -> i32,
+    present_frames: unsafe extern "C" fn(*const u64, u32, u32, u32) -> i32,
     idle: unsafe extern "C" fn(),
     status: unsafe extern "C" fn(*mut c_char, u32) -> u32,
 }
@@ -87,6 +90,8 @@ fn api() -> Option<&'static Api> {
             set_window: sym!("armflash_lsfg_set_window", unsafe extern "C" fn(*mut c_void) -> i32),
             release_window: sym!("armflash_lsfg_release_window", unsafe extern "C" fn()),
             present: sym!("armflash_lsfg_present", unsafe extern "C" fn(u64, u32, u32, u32, f32, f32) -> i32),
+            generate: sym!("armflash_lsfg_generate", unsafe extern "C" fn(u64, u32, u32, u32, f32, f32, *const u64, u32) -> i32),
+            present_frames: sym!("armflash_lsfg_present_frames", unsafe extern "C" fn(*const u64, u32, u32, u32) -> i32),
             idle: sym!("armflash_lsfg_idle", unsafe extern "C" fn()),
             status: sym!("armflash_lsfg_status", unsafe extern "C" fn(*mut c_char, u32) -> u32),
             _lib: lib,
@@ -236,14 +241,38 @@ pub fn idle() {
 /// this time, negative when the device or window is gone.
 pub fn present(texture: &wgpu::Texture, content_rate: f32, display_rate: f32) -> i32 {
     let Some(a) = api() else { return -1 };
-    let Some(raw) = (unsafe { texture.as_hal::<wgpu_hal::api::Vulkan>() }).map(|t| unsafe { t.raw_handle() }.as_raw()) else {
-        return -1;
-    };
-    let format = match texture.format() {
+    let Some(raw) = raw_image(texture) else { return -1 };
+    unsafe { (a.present)(raw, texture.width(), texture.height(), vk_format(texture), content_rate, display_rate) }
+}
+
+/// A texture's VkImage, as the library takes it.
+pub fn raw_image(texture: &wgpu::Texture) -> Option<u64> {
+    (unsafe { texture.as_hal::<wgpu_hal::api::Vulkan>() }).map(|t| unsafe { t.raw_handle() }.as_raw())
+}
+
+fn vk_format(texture: &wgpu::Texture) -> u32 {
+    match texture.format() {
         wgpu::TextureFormat::Bgra8Unorm => 44, // VK_FORMAT_B8G8R8A8_UNORM
         _ => 37,                               // VK_FORMAT_R8G8B8A8_UNORM
-    };
-    unsafe { (a.present)(raw, texture.width(), texture.height(), format, content_rate, display_rate) }
+    }
+}
+
+/// With a RetroArch chain, step one: frame generation on Ruffle's unshaded frame [source], its
+/// generated frames copied into [targets] (left in TRANSFER_DST, where the caller's one-pixel copy
+/// put them) for the chain to shade. How many it wrote; -2 = skip this frame; below that = gone.
+pub fn generate(source: &wgpu::Texture, content_rate: f32, display_rate: f32, targets: &[u64]) -> i32 {
+    let Some(a) = api() else { return -1 };
+    let Some(raw) = raw_image(source) else { return -1 };
+    unsafe {
+        (a.generate)(raw, source.width(), source.height(), vk_format(source), content_rate, display_rate, targets.as_ptr(), targets.len() as u32)
+    }
+}
+
+/// Step two: the shaded frames ([images], generated first, real last; each left by the chain's
+/// last render pass), presented. 1 presented, 0 not this time, negative when gone.
+pub fn present_frames(images: &[u64], width: u32, height: u32) -> i32 {
+    let Some(a) = api() else { return -1 };
+    unsafe { (a.present_frames)(images.as_ptr(), images.len() as u32, width, height) }
 }
 
 static CONTENT_RATE: AtomicU32 = AtomicU32::new(0);
