@@ -306,13 +306,15 @@ private fun TopBar(vm: BrowseVm, onMenu: (() -> Unit)?, onConfig: () -> Unit) {
     }
 }
 
+/** A small button. With no [onClick] it is only a label, on a row that takes the click and the
+ *  pad's focus itself (a lone chip at a row's far end is hard for the D-pad to land on). */
 @Composable
-fun Chip(label: String, on: Boolean, onClick: () -> Unit) {
+fun Chip(label: String, on: Boolean, onClick: (() -> Unit)?) {
     Box(
-        Modifier.padFocus(RoundedCornerShape(5.dp)).clip(RoundedCornerShape(5.dp))
+        (if (onClick != null) Modifier.padFocus(RoundedCornerShape(5.dp)) else Modifier).clip(RoundedCornerShape(5.dp))
             .background(if (on) Fp.Play else Color(0xFF3A3A3E))
             .border(1.dp, Color(0xFF555559), RoundedCornerShape(5.dp))
-            .clickable(onClick = onClick)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)

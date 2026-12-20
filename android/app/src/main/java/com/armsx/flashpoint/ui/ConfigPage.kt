@@ -487,20 +487,29 @@ private fun DriverSection(vm: BrowseVm) {
                     Text(source, color = Fp.Strong, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
                     Text("${drivers.size}", color = Fp.TextDim, fontSize = 13.sp)
                 }
+                // The whole row is the button, as the installed drivers' rows are: the D-pad
+                // weighs sideways distance too, so a lone Get at the far right got skipped going
+                // down, the full-width source row under it being "closer".
                 if (open) drivers.forEach { rd ->
-                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 3.dp, bottom = 3.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 16.dp, top = 3.dp, bottom = 3.dp)
+                            .padFocus(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (busyId == null) scope.launch {
+                                    busyId = rd.id; message = null
+                                    val d = withContext(Dispatchers.IO) { runCatching { cd.download(ctx, rd) }.getOrNull() }
+                                    busyId = null
+                                    if (d != null) { refresh(); use(d.id); message = "Installed ${d.name}" } else message = "Download failed"
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    ) {
                         Column(Modifier.weight(1f)) {
                             Text(rd.title.ifBlank { rd.assetName }, color = Fp.Text, fontSize = 14.sp)
                             Text(listOf(rd.source, rd.tagName).filter(String::isNotBlank).joinToString(" \u00B7 "), color = Fp.TextDim, fontSize = 12.sp)
                         }
-                        Chip(if (busyId == rd.id) "Installing\u2026" else "Get", false) {
-                            if (busyId == null) scope.launch {
-                                busyId = rd.id; message = null
-                                val d = withContext(Dispatchers.IO) { runCatching { cd.download(ctx, rd) }.getOrNull() }
-                                busyId = null
-                                if (d != null) { refresh(); use(d.id); message = "Installed ${d.name}" } else message = "Download failed"
-                            }
-                        }
+                        Chip(if (busyId == rd.id) "Installing\u2026" else "Get", false, null)
                     }
                 }
             }
