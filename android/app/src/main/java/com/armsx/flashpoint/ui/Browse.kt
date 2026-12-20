@@ -148,7 +148,7 @@ private fun Sidebar(vm: BrowseVm, modifier: Modifier, onPicked: () -> Unit = {})
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { managing = null },
             title = { Text(p.title) },
-            text = { Text("Download gets every game in it, with logos and screenshots, in the Downloads tab. Export saves it as a Flashpoint playlist file (.json), which desktop Flashpoint and ARMFlash's Import Playlist read.") },
+            text = { Text("Download installs the games in this playlist that are not on this device yet, with their logos and screenshots, so they are ready to play offline. Games you already have are skipped, and progress shows in the Downloads tab. Export saves it as a Flashpoint playlist file (.json), which desktop Flashpoint and ARMFlash's Import Playlist read.") },
             confirmButton = {
                 Row {
                     androidx.compose.material3.TextButton(onClick = { managing = null; deleting = p }, modifier = Modifier.padFocus(RoundedCornerShape(20.dp))) { Text("Delete") }

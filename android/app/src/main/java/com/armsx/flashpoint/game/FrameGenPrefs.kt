@@ -54,7 +54,10 @@ object FrameGenPrefs {
             enabled = o.optBoolean("enabled", false),
             multiplier = o.optInt("multiplier", 2).coerceIn(2, 4),
             motion = o.optInt("motion", 100).coerceIn(25, 100),
-            fp16 = o.optBoolean("fp16", true),
+            // Half Precision is on by default, as in ARMSX2 and ARMSX3. Until version 2 of this file
+            // it was off by default and saved with every other change, so an old "off" is the old
+            // default, not a choice: settings from before then start with it on.
+            fp16 = if (o.optInt("version", 1) >= 2) o.optBoolean("fp16", true) else true,
             adaptive = o.optBoolean("adaptive", false),
             dll = o.optString("dll", ""),
             model = o.optInt("model", 0).coerceIn(0, 1),
@@ -66,6 +69,7 @@ object FrameGenPrefs {
 
     fun save(ctx: Context, s: FrameGenSettings) {
         val o = JSONObject()
+            .put("version", 2)
             .put("enabled", s.enabled).put("multiplier", s.multiplier).put("motion", s.motion)
             .put("fp16", s.fp16).put("adaptive", s.adaptive).put("dll", s.dll)
             .put("model", s.model).put("performance", s.performance)

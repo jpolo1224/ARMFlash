@@ -34,6 +34,11 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -61,6 +66,10 @@ import kotlin.math.abs
  *
  * [step] is what an arrow moves; a slider with fixed stops snaps to them. [onValueChangeFinished]
  * runs when an arrow is let go, as it does when the thumb is.
+ *
+ * Under the pad, left and right move one [step] too, and letting go of the button counts as
+ * letting go of the thumb. Material's own key handling moved 1% of the range a press and never
+ * said it had finished, so a setting saved when the change finishes was never saved by the pad.
  */
 @Composable
 fun ArrowSlider(
@@ -76,6 +85,9 @@ fun ArrowSlider(
     onTyped: ((Double) -> Unit)? = null,
 ) {
     val latestValue by rememberUpdatedState(value)
+    val latestChange by rememberUpdatedState(onValueChange)
+    val latestFinished by rememberUpdatedState(onValueChangeFinished)
+    val latestEnabled by rememberUpdatedState(enabled)
     fun stepped(delta: Int): Float {
         val raw = latestValue + delta * step
         val snapped = if (step > 0f) Math.round((raw - valueRange.start) / step) * step + valueRange.start else raw
@@ -91,7 +103,19 @@ fun ArrowSlider(
             valueRange = valueRange,
             onValueChangeFinished = onValueChangeFinished,
             enabled = enabled,
-            modifier = Modifier.weight(1f).then(sliderModifier),
+            modifier = Modifier.weight(1f).then(sliderModifier).onPreviewKeyEvent { e ->
+                val d = when (e.key) {
+                    Key.DirectionLeft -> -1
+                    Key.DirectionRight -> 1
+                    else -> return@onPreviewKeyEvent false
+                }
+                if (!latestEnabled) return@onPreviewKeyEvent false
+                when (e.type) {
+                    KeyEventType.KeyDown -> latestChange(stepped(d))
+                    KeyEventType.KeyUp -> latestFinished?.invoke()
+                }
+                true
+            },
         )
         SliderStepArrow("›", "Increase", enabled && value < valueRange.endInclusive, onRelease = onValueChangeFinished) {
             onValueChange(stepped(1))

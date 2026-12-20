@@ -13,7 +13,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
+import androidx.compose.foundation.layout.widthIn
+import com.armsx.flashpoint.ui.ArrowSlider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -276,10 +277,10 @@ fun FrameGenCard(host: OverlayHost) {
             Spacer(Modifier.height(6.dp))
             var motion by remember(s.motion) { mutableStateOf(s.motion) }
             Text("${T.MOTION}  " + if (motion >= 100) T.MOTION_AUTO else "$motion%", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
-            Slider(
-                motion.toFloat(), { motion = it.roundToInt() }, valueRange = 25f..100f,
+            ArrowSlider(
+                motion.toFloat(), { motion = it.roundToInt() }, valueRange = 25f..100f, step = 5f,
                 onValueChangeFinished = { set(s.copy(motion = motion)) },
-                modifier = Modifier.sliderPadKeys().menuFocus(RoundedCornerShape(12.dp)),
+                sliderModifier = Modifier.sliderPadKeys().menuFocus(RoundedCornerShape(12.dp)),
             )
             Hint(T.MOTION_DESCRIPTION)
             Spacer(Modifier.height(6.dp))
@@ -366,13 +367,12 @@ fun FrameGenConfig() {
     ConfigRow(T.PERFORMANCE, T.PERFORMANCE_DESCRIPTION) { Switch(s.performance, { set(s.copy(performance = it)) }) }
     ConfigRow(T.FP16, T.FP16_DESCRIPTION) { Switch(s.fp16, { set(s.copy(fp16 = it)) }) }
     var motion by remember(s.motion) { mutableStateOf(s.motion) }
-    ConfigRow(T.MOTION + "  " + if (motion >= 100) T.MOTION_AUTO else "$motion%", T.MOTION_DESCRIPTION) {
-        Slider(
-            motion.toFloat(), { motion = it.roundToInt() }, valueRange = 25f..100f,
-            onValueChangeFinished = { set(s.copy(motion = motion)) },
-            modifier = Modifier.sliderPadKeys(),
-        )
-    }
+    ConfigRow(T.MOTION + "  " + if (motion >= 100) T.MOTION_AUTO else "$motion%", T.MOTION_DESCRIPTION) {}
+    ArrowSlider(
+        motion.toFloat(), { motion = it.roundToInt() }, valueRange = 25f..100f, step = 5f,
+        onValueChangeFinished = { set(s.copy(motion = motion)) },
+        modifier = Modifier.widthIn(max = 500.dp), sliderModifier = Modifier.sliderPadKeys(),
+    )
     ConfigRow(T.DLL, dllStatus(s, import)) {
         Chip(if (s.dll.isBlank()) "Choose" else "Change", false) { import.launch() }
     }
